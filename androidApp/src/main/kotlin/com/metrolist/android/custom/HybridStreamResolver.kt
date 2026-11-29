@@ -547,6 +547,33 @@ object CustomMediaCacheManager {
         }
     }
 
+    /** Последовательное скачивание одного трека в 4 ГБ FIFO-кэш (для «Прогреть волну в дорогу»). */
+    suspend fun cacheWaveTrackSuspend(
+        song: SongItem,
+        resource: PlaybackResource? = null,
+        vibeTag: String? = null,
+    ): Boolean {
+        val dir = waveCacheDir ?: return false
+        if (song.id.isBlank() || song.isLocal || song.isLive || song.isPodcast) return false
+        if (hasLocalFile(song.id)) return true
+        val safe = safeKey(song.id)
+        if (!activeDownloads.add("wave::$safe")) return false
+        return try {
+            val targetResource =
+                resource?.takeIf { isDirectlyCacheable(it) }
+                    ?: HybridStreamResolver.resolveDirectForCache(song)?.takeIf { isDirectlyCacheable(it) }
+                    ?: return false
+            val ok = downloadToDir(dir, safe, song, targetResource, vibeTag = vibeTag)
+            if (ok) {
+                trimDirToLimit(dir, MAX_WAVE_CACHE_BYTES)
+                refreshStats()
+            }
+            ok
+        } finally {
+            activeDownloads.remove("wave::$safe")
+        }
+    }
+
     /**
      * Фоновая предзагрузка текущего + 2–3 следующих треков (или 5–6 при нестабильной сети)
      * для любой очереди, чтобы музыка не обрывалась при пропадании интернета.
