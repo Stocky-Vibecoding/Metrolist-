@@ -1862,9 +1862,18 @@ private fun LiveMascotVideoLayer(
             }
         },
         update = { tv ->
-            textureViewRef = tv
+            if (textureViewRef !== tv) {
+                textureViewRef = tv
+                exoPlayer.setVideoTextureView(tv)
+            }
             applyCenterCropTransform(tv, videoWidth, videoHeight)
             applyKeyShader(tv)
+        },
+        onRelease = { tv ->
+            if (textureViewRef === tv) {
+                exoPlayer.clearVideoTextureView(tv)
+                textureViewRef = null
+            }
         },
         modifier = modifier.clipToBounds(),
     )
