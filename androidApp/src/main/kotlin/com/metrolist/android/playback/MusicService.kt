@@ -1002,12 +1002,23 @@ class MusicService :
         }
     }
 
+    internal fun markTrackFinalizedForDislike(songId: String) {
+        if (trackedSong?.id == songId) {
+            trackedFinalized = true
+        }
+    }
+
+    internal fun replaceUpcomingWaveQueue(songs: List<SongItem>) {
+        queueCoordinator.replaceUpcomingWaveQueue(songs)
+    }
+
     private fun finalizePreviousTrackedPlayback() {
         val prevSong = trackedSong ?: return
         if (trackedInstanceId <= 0L || trackedCompletedRecorded || trackedFinalized) return
         trackedFinalized = true
 
         val engine = AiWaveEngine.sharedInstance ?: return
+        if (engine.isRecentlyDisliked(prevSong.id)) return
         val playedMs = trackedAccumulatedPlayedMs
         when {
             playedMs >= QUICK_SKIP_THRESHOLD_MS -> {
@@ -1016,7 +1027,7 @@ class MusicService :
             }
             trackedStartPositionMs < QUICK_SKIP_THRESHOLD_MS && playedMs >= QUICK_SKIP_MIN_PLAYED_MS -> {
                 // Быстрый скип (<28с) — фиксируем сигнал и проверяем авторазворот волны (3 подряд)
-                engine.recordSessionSkip(prevSong, isQuickSkip = true)
+                engine.recordSessionSkip(prevSong, isQuickSkip = true, playedMs = playedMs)
                 if (queueCoordinator.isMyWaveQueue()) {
                     queueCoordinator.triggerAutoPivotInBackground()
                 }
