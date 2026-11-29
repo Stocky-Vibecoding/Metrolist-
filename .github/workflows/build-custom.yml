@@ -10,6 +10,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -25,6 +27,29 @@ jobs:
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare persistent debug keystore
+        run: |
+          mkdir -p ~/.android .github/signing
+          if [ -f .github/signing/debug.keystore ]; then
+            cp .github/signing/debug.keystore ~/.android/debug.keystore
+          else
+            keytool -genkey -v \
+              -keystore .github/signing/debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            cp .github/signing/debug.keystore ~/.android/debug.keystore
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -f .github/signing/debug.keystore
+            git commit -m "chore: persist debug signing keystore [skip ci]"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
 
       - name: Build Debug APK
         run: |
