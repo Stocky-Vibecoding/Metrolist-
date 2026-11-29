@@ -1832,7 +1832,7 @@ class AiWaveEngine(
                     )
 
             val needFreshnessCheck =
-                strictEra == WaveEra.FRESH || strictEra == WaveEra.MODERN || item.isFreshSlot
+                strictEra != WaveEra.ANY || item.isFreshSlot
 
             // Запускаем Deezer и первичный источник ОДНОВРЕМЕННО
             val deezerTask =
