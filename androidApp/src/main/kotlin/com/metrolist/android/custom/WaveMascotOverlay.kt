@@ -999,11 +999,15 @@ fun WaveHomeScreen(
     val isCurrentLiked = currentSong?.id?.let { it in likedIds } == true
 
     var mascotPhrase by remember { mutableStateOf<String?>(null) }
+    var eventBubbleText by remember { mutableStateOf<String?>(null) }
     var lastPhraseSongId by remember { mutableStateOf<String?>(null) }
     var waveGenJob by remember { mutableStateOf<Job?>(null) }
     var phraseRefreshJob by remember { mutableStateOf<Job?>(null) }
     var showWaveSettingsSheet by remember { mutableStateOf(false) }
     var showSourcePickerSheet by remember { mutableStateOf(false) }
+
+    val latestMascotEvent by MascotEventPhrases.latestEvent.collectAsState()
+    val warmupProgress by WaveRoadWarmupRunner.progress.collectAsState()
 
     val isMascotVideoActive =
         isScreenActive && !showWaveSettingsSheet && !showSourcePickerSheet
@@ -1014,11 +1018,25 @@ fun WaveHomeScreen(
             cfg.waveEra.takeIf { it != WaveEra.ANY }?.label,
         ).joinToString(", ").ifBlank { cfg.waveMood.label }
 
-    LaunchedEffect(currentSong?.id) {
+    LaunchedEffect(latestMascotEvent?.id) {
+        val ev = latestMascotEvent ?: return@LaunchedEffect
+        eventBubbleText = ev.text
+        delay(6_500L)
+        if (eventBubbleText == ev.text) {
+            eventBubbleText = null
+        }
+        MascotEventPhrases.consume(ev.id)
+    }
+
+    LaunchedEffect(currentSong?.id, isPlaying) {
         val song = currentSong
         if (song == null) {
             mascotPhrase = null
             lastPhraseSongId = null
+            return@LaunchedEffect
+        }
+        // Спящий маскот (на паузе) не тратит квоту Gemini
+        if (!isPlaying) {
             return@LaunchedEffect
         }
         if (song.id == lastPhraseSongId && !mascotPhrase.isNullOrBlank()) {
@@ -1028,7 +1046,7 @@ fun WaveHomeScreen(
         lastPhraseSongId = song.id
         mascotPhrase = null
         delay(650L)
-        if (currentSong?.id != song.id) return@LaunchedEffect
+        if (currentSong?.id != song.id || !isPlaying) return@LaunchedEffect
 
         val artist = song.artists.joinToString(", ") { it.name }.trim()
         val bankPhrase =
@@ -1076,6 +1094,7 @@ fun WaveHomeScreen(
                         null
                     }
                 if (currentSong?.id == song.id) {
+                    eventBubbleText = null
                     mascotPhrase = fresh ?: pickFallbackMascotPhrase(cfg.waveMood, previousPhrase)
                 }
             }
@@ -1083,7 +1102,19 @@ fun WaveHomeScreen(
 
     fun regenerateWave() {
         val conn = playerConnection ?: return
-        val excludeCurrent = setOfNotNull(currentSong?.id)
+        val startSongId = currentSong?.id
+        val startQueueTitle = conn.queueTitle.value
+        val excludeCurrent = setOfNotNull(startSongId)
+        MascotEventPhrases.emitLateNightIfApplicable()
+
+        fun canApplyWaveToPlayer(): Boolean {
+            val activeTitle = conn.queueTitle.value
+            val activeSongId = conn.currentSong.value?.id
+            val stillOnStartTrack = activeTitle == startQueueTitle && activeSongId == startSongId
+            val alreadyInWave = activeTitle == "Моя волна"
+            return stillOnStartTrack || alreadyInWave
+        }
+
         waveGenJob?.cancel()
         waveGenJob =
             scope.launch {
@@ -1093,20 +1124,22 @@ fun WaveHomeScreen(
                         backgroundLabel = false,
                         excludeIds = excludeCurrent,
                         onEarlyBatchReady = { early ->
-                            earlyStarted = true
-                            conn.playQueue(
-                                songs = early,
-                                queueTitle = "Моя волна",
-                                finite = false,
-                                forceStartPlaying = true,
-                            )
+                            if (canApplyWaveToPlayer()) {
+                                earlyStarted = true
+                                conn.playQueue(
+                                    songs = early,
+                                    queueTitle = "Моя волна",
+                                    finite = false,
+                                    forceStartPlaying = true,
+                                )
+                            }
                         },
                     ).onSuccess { fresh ->
                         if (earlyStarted) {
-                            if (conn.queueTitle.value?.startsWith("Моя волна") == true) {
+                            if (conn.queueTitle.value == "Моя волна") {
                                 conn.replaceUpcomingWaveQueue(fresh)
                             }
-                        } else {
+                        } else if (canApplyWaveToPlayer()) {
                             conn.playQueue(
                                 songs = fresh,
                                 queueTitle = "Моя волна",
@@ -1115,7 +1148,7 @@ fun WaveHomeScreen(
                             )
                         }
                     }.onFailure { err ->
-                        if (!earlyStarted) {
+                        if (!earlyStarted && canApplyWaveToPlayer()) {
                             Toast.makeText(context, err.message ?: "Не удалось обновить волну", Toast.LENGTH_SHORT).show()
                         }
                     }
@@ -1125,6 +1158,7 @@ fun WaveHomeScreen(
     fun resumeOrStartWave() {
         val conn = playerConnection ?: return
         val excludeCurrent = setOfNotNull(currentSong?.id)
+        MascotEventPhrases.emitLateNightIfApplicable()
         val starter = aiWaveEngine.buildInstantStarterDetailed(excludeIds = excludeCurrent, limit = 40)
         if (starter.songs.isEmpty()) {
             regenerateWave()
@@ -1166,12 +1200,12 @@ fun WaveHomeScreen(
                         backgroundLabel = true,
                         excludeIds = excludeForFresh,
                         onEarlyBatchReady = { early ->
-                            if (conn.queueTitle.value?.startsWith("Моя волна") == true) {
+                            if (conn.queueTitle.value == "Моя волна") {
                                 conn.replaceUpcomingWaveQueue(early)
                             }
                         },
                     ).onSuccess { fresh ->
-                        if (conn.queueTitle.value?.startsWith("Моя волна") == true) {
+                        if (conn.queueTitle.value == "Моя волна") {
                             conn.replaceUpcomingWaveQueue(fresh)
                         }
                     }
@@ -1180,6 +1214,7 @@ fun WaveHomeScreen(
 
     fun startOrToggleWave() {
         if (currentSong != null && playerConnection != null) {
+            if (!isPlaying) MascotEventPhrases.emitLateNightIfApplicable()
             playerConnection.togglePlayPause()
             return
         }
@@ -1190,6 +1225,7 @@ fun WaveHomeScreen(
         when {
             !waveStatus.isNullOrBlank() -> waveStatus
             isGenerating -> "Подбираю волну…"
+            !eventBubbleText.isNullOrBlank() -> eventBubbleText
             isPlaying && !mascotPhrase.isNullOrBlank() -> mascotPhrase
             else -> null
         }
