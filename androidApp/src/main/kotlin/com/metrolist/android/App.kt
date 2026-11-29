@@ -427,6 +427,11 @@ class App :
     private fun startDatabaseDependentServices() {
         get<CoroutineScope>().launch(Dispatchers.IO) {
             SongLikeState.recoverDatabaseLikes(get<MusicDatabase>())
+            CustomAutoBackupManager.runIfDue(
+                appContext = applicationContext,
+                configStore = get<CustomConfigStore>(),
+                extraLikedIds = SongLikeState.likedSongIds,
+            )
         }
         get<CoroutineScope>().launch {
             MusicRecognitionService.status.collect {
