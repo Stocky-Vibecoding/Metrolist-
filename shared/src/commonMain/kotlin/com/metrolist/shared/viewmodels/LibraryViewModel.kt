@@ -376,6 +376,12 @@ class LibraryViewModel(
     ) {
         syncRetryJob?.cancel()
         syncRetryJob = null
+        if (LocalProfileBridge.localModeEnabled || Settings.shared.innerTubeCookie.isBlank()) {
+            _uiState.update { it.copy(isLoading = false, isRefreshing = false, error = false) }
+            YouTubeSyncState.succeeded("library")
+            localReloads.trySend(Unit)
+            return
+        }
         val accountKey = currentLibraryAccountKey()
         val accountChanged =
             observedAccountKey != accountKey ||
