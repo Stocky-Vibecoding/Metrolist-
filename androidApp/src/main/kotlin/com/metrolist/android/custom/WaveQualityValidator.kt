@@ -21,6 +21,7 @@ object WaveQualityValidator {
         listOf(
             "remaster",
             "deluxe",
+            "expanded",
             "anniversary",
             "greatest hits",
             "best of",
