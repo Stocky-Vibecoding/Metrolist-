@@ -159,36 +159,6 @@ internal class AndroidQueueTransitions(
             }
         }
 
-        // Фоновая предзагрузка текущего + 2–3 (или 5–6 при нестабильной сети) следующих треков в 4 ГБ кэш
-        scope.launch {
-            combine(
-                player.currentMediaItemIndex,
-                player.songQueue,
-                player.currentPlaybackResource,
-            ) { index, songs, resource ->
-                Triple(index, songs.drop(index.coerceAtLeast(0)).take(6), resource?.videoId)
-            }.distinctUntilChanged()
-                .collectLatest { (index, upcoming, _) ->
-                    if (index < 0 || upcoming.isEmpty()) return@collectLatest
-                    val vibeTag =
-                        if (queue.isMyWaveQueue()) {
-                            AiWaveEngine.sharedInstance?.currentVibeTag()
-                        } else {
-                            null
-                        }
-                    CustomMediaCacheManager.preloadUpcomingTracks(
-                        songs = upcoming,
-                        vibeTag = vibeTag,
-                    )
-                    // Лёгкий пре-резолв ссылки следующего трека для мгновенного переключения
-                    upcoming.getOrNull(1)?.let { nextSong ->
-                        scope.launch(Dispatchers.IO) {
-                            HybridStreamResolver.preResolve(nextSong)
-                        }
-                    }
-                }
-        }
-
         scope.launch {
             combine(
                 player.currentPosition,
@@ -209,13 +179,14 @@ internal class AndroidQueueTransitions(
                 val current = player.currentSong.value
                 val isGapless =
                     Settings.shared.crossfadeGapless && songsShareAlbum(current, next)
-                val crossfadeActive = effectiveCrossfadeEnabled()
+                val isWave = queue.isMyWaveQueue()
+                val crossfadeActive = effectiveCrossfadeEnabled(isWaveQueue = isWave)
                 val crossfadeDurationMs =
                     playbackCrossfadeDurationMs(
                         enabled = crossfadeActive,
                         preserveSameAlbumGapless = Settings.shared.crossfadeGapless,
                         sameAlbum = isGapless,
-                        configuredDurationMs = effectiveCrossfadeDurationMs(),
+                        configuredDurationMs = effectiveCrossfadeDurationMs(isWaveQueue = isWave),
                         outgoingDurationMs = duration,
                         incomingDurationMs = next.duration?.times(1_000L) ?: duration,
                     )
