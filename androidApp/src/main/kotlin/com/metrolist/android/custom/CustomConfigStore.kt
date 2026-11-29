@@ -187,6 +187,8 @@ data class CustomAppConfig(
     val useWaveAsHome: Boolean = true,
     val mascotEnabled: Boolean = true,
     val mascotFolderUri: String = "",
+    val waveCrossfadeEnabled: Boolean = true,
+    val waveCrossfadeDurationSec: Int = 3,
     val neonColorMode: NeonColorMode = NeonColorMode.AUTO,
     val waveCharacter: WaveCharacter = WaveCharacter.DEFAULT,
     val waveEra: WaveEra = WaveEra.ANY,
