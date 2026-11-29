@@ -345,36 +345,73 @@ class DeezerReferenceClient {
 
                 val cutoffMs = System.currentTimeMillis() - maxAgeDays.toLong() * 24L * 3600L * 1_000L
 
-                val recent = mutableListOf<Pair<Long, ExternalCatalogTrack>>()
+                val recentAlbums = mutableListOf<Triple<Long, Int?, JSONObject>>()
                 for (i in 0 until albums.length()) {
                     val alb = albums.optJSONObject(i) ?: continue
                     val albId = alb.optString("id").trim()
                     val title = alb.optString("title").trim()
                     val releaseStr = alb.optString("release_date").trim()
                     if (albId.isBlank() || title.isBlank() || releaseStr.length < 10) continue
+                    val recordType = alb.optString("record_type").trim()
+                    if (WaveQualityValidator.isReissueOrCompilationAlbum(title, recordType)) continue
                     val (relYear, releaseMs) = parseIsoReleaseDate(releaseStr)
                     if (releaseMs == null || releaseMs < cutoffMs) continue
+                    recentAlbums.add(Triple(releaseMs, relYear, alb))
+                }
+
+                val expandedTracks = mutableListOf<ExternalCatalogTrack>()
+                for ((releaseMs, relYear, alb) in recentAlbums.sortedByDescending { it.first }.take(limit.coerceAtLeast(2))) {
+                    if (expandedTracks.size >= limit) break
+                    val albId = alb.optString("id").trim()
                     val cover =
                         alb.optString("cover_xl").takeIf { it.isNotBlank() }
                             ?: alb.optString("cover_big").takeIf { it.isNotBlank() }
-                    recent.add(
-                        releaseMs to
+                    val tracksResp =
+                        try {
+                            CustomHttp.get(
+                                url = "${apiBaseUrl()}/album/$albId/tracks?limit=8",
+                                timeoutMs = 4_000,
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        }
+                    val trackArr =
+                        if (tracksResp?.isSuccess == true) {
+                            JSONObject(tracksResp.body).optJSONArray("data")
+                        } else {
+                            null
+                        } ?: continue
+                    var addedFromAlbum = 0
+                    for (j in 0 until trackArr.length()) {
+                        if (expandedTracks.size >= limit || addedFromAlbum >= 2) break
+                        val tr = trackArr.optJSONObject(j) ?: continue
+                        val trId = tr.optString("id").trim()
+                        val trTitle = tr.optString("title").trim()
+                        val dur = tr.optLong("duration", 0L)
+                        if (trId.isBlank() || trTitle.isBlank() || dur < 60L) continue
+                        if (WaveQualityValidator.isSkitOrNonTrack(trTitle, dur)) continue
+                        val trArtist = tr.optJSONObject("artist")?.optString("name")?.trim().orEmpty().ifBlank { resolvedName }
+                        val candidate =
                             ExternalCatalogTrack(
                                 source = "deezer",
-                                externalId = "dz_alb_$albId",
-                                artist = resolvedName,
-                                title = title,
+                                externalId = "dz_$trId",
+                                artist = trArtist,
+                                title = trTitle,
+                                durationSec = dur,
                                 coverUrl = cover,
-                                isExplicit = alb.optBoolean("explicit_lyrics", false),
+                                isExplicit = tr.optBoolean("explicit_lyrics", alb.optBoolean("explicit_lyrics", false)),
                                 releaseYear = relYear,
                                 releaseDateMs = releaseMs,
-                            ),
-                    )
+                            )
+                        if (WaveQualityValidator.isRealCatalogTrack(candidate)) {
+                            expandedTracks.add(candidate)
+                            addedFromAlbum += 1
+                        }
+                    }
                 }
-                recent
-                    .sortedByDescending { it.first }
-                    .take(limit)
-                    .map { it.second }
+                expandedTracks.take(limit)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
