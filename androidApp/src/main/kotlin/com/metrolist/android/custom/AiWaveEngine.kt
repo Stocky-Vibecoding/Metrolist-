@@ -1142,26 +1142,26 @@ class AiWaveEngine(
         candidates: List<ResolvedWaveCandidate>,
         strictEra: WaveEra,
     ): List<ResolvedWaveCandidate> {
-        if (strictEra != WaveEra.FRESH && strictEra != WaveEra.MODERN) {
+        if (strictEra == WaveEra.ANY) {
             return candidates
         }
+        // Для FRESH / MODERN / RETRO / Y2000S / Y90S никогда не возвращаем knownStale
         val nonStale = candidates.filterNot { it.knownStale }
         val verified = nonStale.filter { it.verifiedFresh }
         val unknown = nonStale.filterNot { it.verifiedFresh }
-        // В «Свежем» если есть достаточно проверенных новинок — держим их, при нехватке мягко добираем без даты
-        val combined =
-            if (strictEra == WaveEra.FRESH && verified.size >= 6) {
-                verified
-            } else {
-                verified + unknown
-            }
-        return if (combined.isNotEmpty()) combined else candidates
+        return if (strictEra == WaveEra.FRESH && verified.size >= 6) {
+            verified
+        } else {
+            verified + unknown
+        }
     }
 
     /**
      * Разнообразит очередь с учётом:
+     * - Пост-валидации языка (RUSSIAN / FOREIGN / INSTRUMENTAL);
+     * - Исключения частых/ядровых артистов при WaveCharacter.DISCOVERY;
      * - Баланса ~50/50 РУ / зарубежка при `WaveLanguage.ANY`;
-     * - Квот свежести (25% РУ до 2 лет + 25% зарубежка до 2 лет при `WaveEra.ANY`, 100% до 1 года при `FRESH`, до 5 лет при `MODERN`);
+     * - Квот свежести (25% РУ до 2 лет + 25% зарубежка до 2 лет при `WaveEra.ANY`, 100% до 1 года при `FRESH`, до 5 лет при `MODERN`, 90-е/2000-е/Ретро);
      * - Ограничения на повторы одного артиста подряд и максимум 2 трека артиста в окне из 8.
      */
     private fun diversifyWaveCandidates(
@@ -1170,13 +1170,40 @@ class AiWaveEngine(
         strictEra: WaveEra,
         previousArtistKey: String? = null,
     ): List<SongItem> {
-        val eraFiltered = filterByEraFreshness(candidates, strictEra)
+        val langFiltered =
+            candidates
+                .filter { cand ->
+                    val art = cand.song.artists.joinToString(", ") { it.name }.trim()
+                    WaveQualityValidator.matchesLanguageFilter(art, cand.song.title, cfg.waveLanguage)
+                }.ifEmpty { candidates }
+
+        val eraFiltered = filterByEraFreshness(langFiltered, strictEra)
+        if (eraFiltered.isEmpty()) return emptyList()
         if (eraFiltered.size <= 2) return eraFiltered.map { it.song }
 
         val likedIds = SongLikeState.likedSongIds
         val likedKeys =
             cfg.likedTracksBackup
                 .mapTo(HashSet()) { CustomConfigStore.buildTrackKey(it.artist, it.title) }
+
+        val coreKnownArtistKeys: Set<String> =
+            if (cfg.waveCharacter == WaveCharacter.DISCOVERY) {
+                buildSet {
+                    cfg.localArtistStats.entries
+                        .filter { it.value.plays >= 2 || it.value.likes >= 1 || it.value.completes >= 1 }
+                        .forEach { add(it.key) }
+                    val extCounts = HashMap<String, Int>()
+                    (cfg.likedTracksBackup + cfg.externalTasteProfile).forEach { item ->
+                        CustomConfigStore.splitArtistNames(item.artist).forEach { single ->
+                            val k = CustomConfigStore.buildArtistKey(single)
+                            if (k.isNotBlank()) extCounts[k] = (extCounts[k] ?: 0) + 1
+                        }
+                    }
+                    extCounts.filterValues { it >= 2 }.keys.forEach(::add)
+                }
+            } else {
+                emptySet()
+            }
 
         val maxFamiliar =
             when (cfg.waveCharacter) {
@@ -1189,6 +1216,11 @@ class AiWaveEngine(
         val usable =
             eraFiltered.filter { cand ->
                 val art = cand.song.artists.joinToString(", ") { it.name }.trim()
+                if (cfg.waveCharacter == WaveCharacter.DISCOVERY &&
+                    WaveQualityValidator.isCoreKnownArtist(art, coreKnownArtistKeys)
+                ) {
+                    return@filter false
+                }
                 val tKey = CustomConfigStore.buildTrackKey(art, cand.song.title)
                 val isLiked = cand.song.id in likedIds || (tKey.isNotBlank() && tKey in likedKeys)
                 if (!isLiked) {
