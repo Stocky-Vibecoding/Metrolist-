@@ -689,9 +689,12 @@ fun HomeScreen(
             PullToRefreshBox(
                 isRefreshing = showTopRefreshIndicator,
                 onRefresh = {
-                    isRefreshing = true
-                    CustomHomeShelvesBridge.requestLoad(force = true)
-                    viewModel.shared.refresh { isRefreshing = false }
+                    if (selectedSource == HomeSourceTab.YOUTUBE) {
+                        isRefreshing = true
+                        viewModel.shared.refresh { isRefreshing = false }
+                    } else {
+                        CustomHomeShelvesBridge.requestLoad(force = true)
+                    }
                 },
                 state = pullToRefreshState,
                 indicator = {
