@@ -1422,10 +1422,25 @@ class AiWaveEngine(
                 appendLine("ВАЖНЫЙ ПОВОРОТ НАСТРОЕНИЯ: пользователь только что пропустил несколько треков подряд. Смени темп, энергетику и поджанр на ДРУГОЙ срез вкуса пользователя из его профиля (сохраняя заданные фильтры языка/настроения/эпохи).")
             }
 
-            if (profile.sessionPositiveTracks.isNotEmpty() && !pivotVibe) {
-                appendLine()
-                appendLine("ПРЯМО СЕЙЧАС В ЭТОЙ СЕССИИ ПОЛЬЗОВАТЕЛЮ ЗАШЛИ (держи похожий вайб, плотность баса и подачу): ${profile.sessionPositiveTracks.joinToString("; ")}.")
+            if (seedSong == null && cfg.waveMood == WaveMood.ANY) {
+                appendLine("Контекст времени суток: ${WaveTasteModel.timeOfDayVibeHint()}.")
             }
+
+            val recentSkipsForDrift =
+                sessionSkippedUntilMs
+                    .filterValues { it > nowMs }
+                    .keys
+                    .mapNotNull { sessionSkippedLabels[it] }
+                    .take(4)
+            WaveTasteModel
+                .buildSessionDriftHint(
+                    recentPositives = profile.sessionPositiveTracks,
+                    recentQuickSkips = recentSkipsForDrift,
+                    pivotVibe = pivotVibe,
+                )?.let { driftHint ->
+                    appendLine()
+                    appendLine("SESSION DRIFT (микро-вайб текущей сессии): $driftHint.")
+                }
 
             if (profile.isNotEmpty) {
                 appendLine()
@@ -1435,6 +1450,9 @@ class AiWaveEngine(
                 }
                 if (profile.topArtists.isNotEmpty()) {
                     appendLine("• Ядро любимых артистов: ${profile.topArtists.joinToString(", ")}.")
+                }
+                if (profile.graphNeighborHints.isNotEmpty()) {
+                    appendLine("• Соседи по графу сцены (Last.fm similar / фиты — используй для ~60% слотов): ${profile.graphNeighborHints.joinToString(", ")}.")
                 }
                 if (profile.extraContextTracks.isNotEmpty()) {
                     appendLine("• Дополнительный контекст вкуса: ${profile.extraContextTracks.joinToString("; ")}.")
@@ -1448,17 +1466,7 @@ class AiWaveEngine(
             }
 
             appendLine()
-            when (cfg.waveCharacter) {
-                WaveCharacter.FAVORITE -> {
-                    appendLine("Баланс: около 45% сильных треков (включая редкие/альбомные) от артистов из ядра и близкой сцены + 55% новых треков того же звучания.")
-                }
-                WaveCharacter.DISCOVERY -> {
-                    appendLine("ВАЖНО: 100% треков должны быть новыми открытиями из той же музыкальной сцены и поджанра. НЕ бери треки и главных артистов из ядра.")
-                }
-                else -> {
-                    appendLine("ВАЖНО: минимум 75% подборки должны составлять НОВЫЕ треки и артисты из ТОЙ ЖЕ сцены, поджанра и уровня продакшена. НЕ копируй треки из списка профиля.")
-                }
-            }
+            appendLine(WaveTasteModel.buildDiscoveryLadderDirective(cfg.waveCharacter))
 
             if (seedSong == null) {
                 when (cfg.waveEra) {
