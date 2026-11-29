@@ -717,11 +717,23 @@ class CustomConfigStore(
 
     /** Собирается строго на лету по нажатию «Экспорт», лишних файлов в памяти не держит. */
     fun exportToJson(extraLikedIds: Set<String> = emptySet()): String =
-        toJson(_config.value, extraLikedIds).toString(2)
+        toJson(_config.value, extraLikedIds, includeCensorshipCache = true).toString(2)
 
     fun importFromJson(rawJson: String): Result<CustomAppConfig> =
         runCatching {
-            val parsed = fromJson(JSONObject(rawJson.trim()))
+            val root = JSONObject(rawJson.trim())
+            val parsed = fromJson(root)
+            root.optJSONObject("censorshipCache")?.let { censObj ->
+                val editor = censorshipPrefs.edit()
+                val keys = censObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    if (k.isNotBlank()) {
+                        editor.putBoolean(k, censObj.optBoolean(k, false))
+                    }
+                }
+                editor.apply()
+            }
             val yandexTokenChanged: Boolean
             val vkTokenChanged: Boolean
             synchronized(stateLock) {
