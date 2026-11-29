@@ -992,7 +992,7 @@ fun WaveHomeScreen(
     val playbackResource by playerConnection?.currentPlaybackResource?.collectAsState(initial = null) ?: remember { mutableStateOf(null) }
     val queueTitle by playerConnection?.queueTitle?.collectAsState(initial = null) ?: remember { mutableStateOf(null) }
 
-    val isPlayingWave = queueTitle?.startsWith("Моя волна") == true
+    val isPlayingWave = queueTitle == "Моя волна" || queueTitle?.startsWith("Моя волна •") == true
     val isOutsideWave = currentSong != null && !isPlayingWave
 
     val likedIds by SongLikeState.likedSongIdsForDisplay.collectAsState(initial = SongLikeState.likedSongIds)
