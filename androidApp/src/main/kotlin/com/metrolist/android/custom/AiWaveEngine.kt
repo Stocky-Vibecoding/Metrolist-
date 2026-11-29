@@ -581,14 +581,19 @@ class AiWaveEngine(
                             if (lastFmSongs.isNotEmpty()) {
                                 lastFmSongs
                             } else {
-                                CustomMediaCacheManager
-                                    .getOfflineCachedSongs(
-                                        preferredVibe = currentVibeTag(cfg),
-                                        preferredArtists = profile.topArtists.toSet(),
-                                        excludeIds = excludeIds,
-                                        limit = targetCount,
-                                    ).let { filterSongsByFeedback(it, respectSessionSkips = true, respectPlayedCooldown = false) }
-                                    .map(::withFallbackCover)
+                                val offlineSongs =
+                                    CustomMediaCacheManager
+                                        .getOfflineCachedSongs(
+                                            preferredVibe = currentVibeTag(cfg),
+                                            preferredArtists = profile.topArtists.toSet(),
+                                            excludeIds = excludeIds,
+                                            limit = targetCount,
+                                        ).let { filterSongsByFeedback(it, respectSessionSkips = true, respectPlayedCooldown = false) }
+                                        .map(::withFallbackCover)
+                                if (offlineSongs.isNotEmpty()) {
+                                    MascotEventPhrases.emit(MascotEventType.OFFLINE_WAVE_FALLBACK)
+                                }
+                                offlineSongs
                             }
                         }
                     }
@@ -629,9 +634,84 @@ class AiWaveEngine(
                 if (!keepErrorStatus) {
                     _statusText.value = null
                 }
+                isEarlyBatchPending = false
                 _isGeneratingWave.value = false
             }
         }
+
+    /**
+     * «Прогреть волну в дорогу»: генерирует 25–30 треков под текущие фильтры
+     * и последовательно скачивает их в 4 ГБ FIFO-кэш с прогрессом и поддержкой отмены.
+     */
+    suspend fun warmWaveForRoad(
+        targetCount: Int = 28,
+        onProgress: (WaveWarmupProgress) -> Unit,
+    ): Result<Int> {
+        val safeTarget = targetCount.coerceIn(15, 30)
+        val cfg = configStore.current
+        val vibeTag = currentVibeTag(cfg)
+        val collected = mutableListOf<SongItem>()
+        val seenIds = HashSet<String>()
+
+        onProgress(WaveWarmupProgress(done = 0, total = safeTarget, currentTitle = "Подбираю треки…", isRunning = true))
+
+        val batches = 2
+        for (b in 0 until batches) {
+            currentCoroutineContext().ensureActive()
+            val need = (safeTarget - collected.size).coerceAtLeast(0)
+            if (need <= 0) break
+            val res =
+                generateWaveSongs(
+                    seedSong = null,
+                    count = minOf(MAX_WAVE_BATCH_SIZE, need),
+                    backgroundLabel = true,
+                    pivotVibe = false,
+                    excludeIds = seenIds,
+                )
+            res.getOrNull().orEmpty().forEach { song ->
+                if (song.id.isNotBlank() && seenIds.add(song.id)) {
+                    collected.add(song)
+                }
+            }
+        }
+
+        if (collected.isEmpty()) {
+            onProgress(WaveWarmupProgress(done = 0, total = safeTarget, isRunning = false))
+            return Result.failure(IllegalStateException("Не удалось подобрать треки для прогрева"))
+        }
+
+        val queue = collected.take(safeTarget)
+        val total = queue.size
+        var cachedCount = 0
+
+        for (song in queue) {
+            currentCoroutineContext().ensureActive()
+            val label =
+                song.artists
+                    .joinToString(", ") { it.name }
+                    .trim()
+                    .let { art -> if (art.isNotBlank()) "$art — ${song.title}" else song.title }
+            onProgress(
+                WaveWarmupProgress(
+                    done = cachedCount,
+                    total = total,
+                    currentTitle = label,
+                    isRunning = true,
+                ),
+            )
+            val ok =
+                withContext(Dispatchers.IO) {
+                    CustomMediaCacheManager.cacheWaveTrackSuspend(song = song, resource = null, vibeTag = vibeTag)
+                }
+            if (ok) cachedCount += 1
+        }
+
+        onProgress(WaveWarmupProgress(done = cachedCount, total = total, currentTitle = "", isRunning = false))
+        if (cachedCount > 0) {
+            MascotEventPhrases.emit(MascotEventType.WAVE_WARMED_OFFLINE)
+        }
+        return Result.success(cachedCount)
+    }
 
     suspend fun generateCustomPlaylist(
         requestText: String,
