@@ -2081,15 +2081,16 @@ class AiWaveEngine(
                 }
             }
 
-            val (verifiedFresh, knownStale) =
+            val eraCheck =
                 if (years.isNotEmpty() || datesMs.isNotEmpty()) {
-                    evaluateReleaseFreshness(
+                    WaveQualityValidator.evaluateEra(
                         earliestDateMs = datesMs.minOrNull(),
                         earliestYear = years.minOrNull(),
+                        era = strictEra,
                         maxAgeDays = maxAgeDays,
                     )
                 } else {
-                    false to false
+                    EraCheckResult(verifiedMatch = false, knownMismatch = false)
                 }
 
             val bestCover = hdCover ?: finalSong.thumbnail?.takeUnless { it == CustomMascotAssets.fallbackCoverUri }
@@ -2110,53 +2111,10 @@ class AiWaveEngine(
                 song = decoratedSong,
                 isRu = isRu,
                 isFreshSlot = item.isFreshSlot,
-                verifiedFresh = verifiedFresh,
-                knownStale = knownStale,
+                verifiedFresh = eraCheck.verifiedMatch,
+                knownStale = eraCheck.knownMismatch,
             )
         }
-
-    /**
-     * Возвращает `(verifiedFresh, knownStale)` по самым ранним известным дате и году выхода.
-     * Если один из источников знает, что оригинальный год релиза строго старше порога — трек считается старым,
-     * даже если в другом источнике он попал в свежий сборник.
-     */
-    private fun evaluateReleaseFreshness(
-        earliestDateMs: Long?,
-        earliestYear: Int?,
-        maxAgeDays: Int,
-    ): Pair<Boolean, Boolean> {
-        val nowMs = System.currentTimeMillis()
-        val cutoffMs = nowMs - maxAgeDays.toLong() * DAY_MS
-        val cutoffCal = Calendar.getInstance().apply { timeInMillis = cutoffMs }
-        val cutoffYear = cutoffCal.get(Calendar.YEAR)
-
-        if (earliestYear != null && earliestYear < cutoffYear) {
-            return false to true
-        }
-
-        if (earliestDateMs != null && earliestDateMs > 0L) {
-            return if (earliestDateMs >= cutoffMs) {
-                true to false
-            } else {
-                false to true
-            }
-        }
-
-        if (earliestYear != null && earliestYear in 1900..2100) {
-            val cal = Calendar.getInstance()
-            val currentYear = cal.get(Calendar.YEAR)
-            val currentMonth = cal.get(Calendar.MONTH) + 1
-
-            return when {
-                earliestYear >= currentYear -> true to false
-                earliestYear > cutoffYear -> true to false
-                // Пограничный год без месяца: для строгого «Свежего (1 год)» в конце года режем прошлый год
-                maxAgeDays <= FRESH_MAX_AGE_DAYS && currentMonth >= 10 -> false to true
-                else -> true to false
-            }
-        }
-        return false to false
-    }
 
     private suspend fun searchYouTubeStrict(
         suggestion: AiTrackSuggestion,
@@ -2187,16 +2145,17 @@ class AiWaveEngine(
         val playable = candidates.filter { !it.isUnavailable && it.id.isNotBlank() }
         if (playable.isEmpty()) return null
         val targetLower = "${suggestion.artist} ${suggestion.title}".lowercase()
+        val allowInstrumental = configStore.current.waveLanguage == WaveLanguage.INSTRUMENTAL
 
         return playable
             .mapNotNull { song ->
                 val art = song.artists.joinToString(", ") { it.name }
                 val candLower = "$art ${song.title}".lowercase()
-                if (hasUnwantedVersionTag(candLower, targetLower)) {
+                val durationSec = song.duration?.toLong()
+                if (WaveQualityValidator.isSkitOrNonTrack(song.title, durationSec)) {
                     return@mapNotNull null
                 }
-                val durationSec = song.duration?.toLong()
-                if (durationSec != null && durationSec in 1L..45L) {
+                if (WaveQualityValidator.hasUnwantedVersionTag(candLower, targetLower, allowInstrumental = allowInstrumental)) {
                     return@mapNotNull null
                 }
                 if (targetDurationSec != null && durationSec != null &&
@@ -2219,18 +2178,6 @@ class AiWaveEngine(
             ?.first
     }
 
-    private fun hasUnwantedVersionTag(
-        candLower: String,
-        targetLower: String,
-    ): Boolean {
-        if (UNWANTED_SUBSTRINGS.any { badTag -> candLower.contains(badTag) && !targetLower.contains(badTag) }) {
-            return true
-        }
-        return UNWANTED_WORD_REGEXES.any { (_, regex) ->
-            regex.containsMatchIn(candLower) && !regex.containsMatchIn(targetLower)
-        }
-    }
-
     companion object {
         private const val TAG = "AiWaveEngine"
         const val DEFAULT_WAVE_BATCH_SIZE = 14
@@ -2245,36 +2192,9 @@ class AiWaveEngine(
         private const val MODERN_MAX_AGE_DAYS = 1_826 // до 5 лет (фильтр «Современное»)
         private const val DAY_MS = 24L * 3600L * 1_000L
         private const val SESSION_SKIP_COOLDOWN_MS = 210 * 60 * 1_000L // 3.5 часа
+        private const val DISLIKE_SKIP_DEDUP_WINDOW_MS = 15_000L
         private const val AUTO_PIVOT_SKIP_THRESHOLD = 3
         private const val AUTO_PIVOT_COOLDOWN_MS = 75_000L
-
-        private val UNWANTED_SUBSTRINGS =
-            listOf(
-                "slowed",
-                "sped up",
-                "spedup",
-                "speed up",
-                "nightcore",
-                "reverb",
-                "8d audio",
-                "karaoke",
-                "караоке",
-                "instrumental",
-                "clean version",
-                "radio edit",
-                "censored",
-                "цензур",
-                "live at",
-                "acoustic",
-                "bass boosted",
-                "snippet",
-                "сниппет",
-            )
-
-        private val UNWANTED_WORD_REGEXES =
-            listOf("cover", "кавер", "минус", "minus").map { word ->
-                word to Regex("(?<![a-zа-яё0-9])${Regex.escape(word)}(?![a-zа-яё0-9])")
-            }
 
         @Volatile
         var sharedInstance: AiWaveEngine? = null
