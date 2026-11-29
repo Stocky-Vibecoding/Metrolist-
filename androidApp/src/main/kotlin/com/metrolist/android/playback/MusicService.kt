@@ -3469,9 +3469,6 @@ class MusicService :
                     customConfigStore.removeLikedTrackBackup(song.id, artist, song.title)
                 }
                 serviceScope.launch(Dispatchers.IO) { CustomMediaCacheManager.invalidateTrack(song.id) }
-                if (queueCoordinator.isMyWaveQueue()) {
-                    queueCoordinator.triggerAutoPivotInBackground()
-                }
                 if (song.id == player.currentSong.value?.id) {
                     skipOrAdvanceAfterDislike()
                 }
