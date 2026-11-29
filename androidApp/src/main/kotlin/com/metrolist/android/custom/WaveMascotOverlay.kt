@@ -2657,11 +2657,19 @@ fun CustomEngineSettingsContent(
     val scope = rememberCoroutineScope()
     val cfg by configStore.config.collectAsState()
     val activeModel by geminiClient.activeModel.collectAsState()
+    val geminiUsage by GeminiUsageTracker.usage.collectAsState()
+    val warmupProgress by WaveRoadWarmupRunner.progress.collectAsState()
     val resolverLogs by ResolverDiagnostics.logs.collectAsState()
     val cacheStats by CustomMediaCacheManager.stats.collectAsState()
     val smartLoudnessEnabled by SmartLoudnessController.enabled.collectAsState()
     val likedIds by SongLikeState.likedSongIdsForDisplay.collectAsState(initial = SongLikeState.likedSongIds)
     val catalogProvider = remember(configStore) { CustomCatalogProvider(configStore) }
+
+    var autoBackups by remember { mutableStateOf<List<AutoBackupInfo>>(emptyList()) }
+
+    LaunchedEffect(Unit) {
+        autoBackups = withContext(Dispatchers.IO) { CustomAutoBackupManager.listBackups(context) }
+    }
 
     DisposableEffect(context) {
         CustomAuthWebViewHelper.registerContext(context)
