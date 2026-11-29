@@ -1302,6 +1302,19 @@ class PlayerConnection(
     private fun skipToPreviousInternal(local: Boolean = false) {
         if (deferUntilConnected { skipToPreviousInternal(local) }) return
         val player = musicService?.player ?: return
+        if (local && _queueTitle.value?.startsWith("Моя волна") == true) {
+            val posMs = player.getRealtimePositionMs()
+            val targetSong =
+                if (posMs > 3_500L) {
+                    player.currentSong.value
+                } else {
+                    val snap = player.queueSnapshot()
+                    snap.displayedItems.getOrNull(snap.currentIndex - 1) ?: player.currentSong.value
+                }
+            if (targetSong != null) {
+                AiWaveEngine.sharedInstance?.recordReplayOrBack(targetSong)
+            }
+        }
         player.skipToPrevious(
             repeatAll = _repeatMode.value == Player.REPEAT_MODE_ALL,
             resumePlayback = if (local && !_castState.value.isConnected) localSongChangeStartsPlayback() else player.wantsPlayback,
