@@ -809,9 +809,10 @@ class CustomConfigStore(
     private fun toJson(
         cfg: CustomAppConfig,
         extraLikedIds: Set<String> = emptySet(),
+        includeCensorshipCache: Boolean = false,
     ): JSONObject =
         JSONObject().apply {
-            put("schemaVersion", 7)
+            put("schemaVersion", 8)
             put("localAccountName", cfg.localAccountName)
             put("useLocalAccountOnly", cfg.useLocalAccountOnly)
             put("hybridResolverEnabled", cfg.hybridResolverEnabled)
@@ -829,6 +830,8 @@ class CustomConfigStore(
             put("useWaveAsHome", cfg.useWaveAsHome)
             put("mascotEnabled", cfg.mascotEnabled)
             put("mascotFolderUri", cfg.mascotFolderUri)
+            put("waveCrossfadeEnabled", cfg.waveCrossfadeEnabled)
+            put("waveCrossfadeDurationSec", cfg.waveCrossfadeDurationSec)
             put("neonColorMode", cfg.neonColorMode.name)
             put("waveCharacter", cfg.waveCharacter.name)
             put("waveEra", cfg.waveEra.name)
