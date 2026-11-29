@@ -1002,6 +1002,7 @@ class CustomConfigStore(
                             completes = item.optInt("c", 0).coerceAtLeast(0),
                             likes = item.optInt("l", 0).coerceAtLeast(0),
                             lastPlayedMs = item.optLong("t", 0L).coerceAtLeast(0L),
+                            gradientScore = item.optDouble("g", 0.0).takeIf { !it.isNaN() }?.coerceIn(-25.0, 120.0) ?: 0.0,
                         ),
                     )
                 }
