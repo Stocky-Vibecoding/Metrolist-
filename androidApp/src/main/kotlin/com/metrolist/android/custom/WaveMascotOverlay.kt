@@ -2449,8 +2449,11 @@ private fun NativeSourceBadge(
 private fun WaveFilterSheetContent(
     config: CustomAppConfig,
     isGenerating: Boolean,
+    warmupProgress: WaveWarmupProgress,
     onUpdate: ((CustomAppConfig) -> CustomAppConfig) -> Unit,
     onApplyOrRefresh: () -> Unit,
+    onStartWarmup: () -> Unit,
+    onCancelWarmup: () -> Unit,
 ) {
     val hasCustomFilters =
         config.waveCharacter != WaveCharacter.DEFAULT ||
@@ -2468,7 +2471,9 @@ private fun WaveFilterSheetContent(
                 }
             WaveEra.FRESH -> "Релизы не старше 1 года с кросс-проверкой даты выхода"
             WaveEra.MODERN -> "Релизы последних 5 лет с отсевом старых хитов"
-            else -> null
+            WaveEra.Y2000S -> "Классика 2000–2009 годов с проверкой даты выхода"
+            WaveEra.Y90S -> "Золотые 1990–1999 годы с проверкой даты выхода"
+            WaveEra.RETRO -> "Ретро до 2000 года с проверкой даты выхода"
         }
 
     Column(
