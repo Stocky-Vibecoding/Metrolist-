@@ -3286,7 +3286,66 @@ fun CustomEngineSettingsContent(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        if (warmupProgress.isRunning) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "Прогрев волны в дорогу: ${warmupProgress.done}/${warmupProgress.total}",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    TextButton(onClick = { WaveRoadWarmupRunner.cancel() }) {
+                        Text("Стоп")
+                    }
+                }
+                val fraction =
+                    if (warmupProgress.total > 0) {
+                        (warmupProgress.done.toFloat() / warmupProgress.total.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
+                LinearProgressIndicator(
+                    progress = { fraction },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (warmupProgress.currentTitle.isNotBlank()) {
+                    Text(
+                        text = warmupProgress.currentTitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (!warmupProgress.isRunning) {
+                Button(
+                    onClick = {
+                        val engine = AiWaveEngine.sharedInstance
+                        if (engine == null) {
+                            statusMessage = "Движок волны ещё не готов"
+                        } else {
+                            statusMessage = "Запускаю прогрев волны в дорогу (28 треков)…"
+                            WaveRoadWarmupRunner.start(engine, targetCount = 28) { res ->
+                                statusMessage =
+                                    res.fold(
+                                        onSuccess = { count -> "Волна прогрета в кэш: $count треков" },
+                                        onFailure = { err -> "Ошибка прогрева: ${err.message}" },
+                                    )
+                            }
+                        }
+                    },
+                ) {
+                    Text("Прогреть в дорогу")
+                }
+            }
             OutlinedButton(
                 onClick = {
                     CustomMediaCacheManager.clearWaveCache()
@@ -3382,7 +3441,24 @@ fun CustomEngineSettingsContent(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     } else {
-                        resolverLogs.take(12).forEach { entry ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "Последние ${minOf(resolverLogs.size, 20)} треков",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            TextButton(
+                                onClick = { ResolverDiagnostics.clearLogs() },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            ) {
+                                Text("Очистить", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                        resolverLogs.take(20).forEach { entry ->
                             Text(
                                 text = "${entry.qualityBadge} (${entry.detail}) — ${entry.trackTitle}",
                                 style = MaterialTheme.typography.bodySmall,
@@ -3398,6 +3474,19 @@ fun CustomEngineSettingsContent(
         HorizontalDivider()
 
         FilterGroupTitle("Полный бэкап .json (ключи, лайки, вкус, источники, ЧС)")
+        val latestAutoBackup = autoBackups.firstOrNull()
+        val autoBackupSubtitle =
+            if (latestAutoBackup != null) {
+                val dateFmt = SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault())
+                "Тихий автобэкап (раз в 5 дней): ${dateFmt.format(Date(latestAutoBackup.timestampMs))} • копий: ${autoBackups.size}"
+            } else {
+                "Тихий автобэкап создаётся автоматически раз в 5 дней (хранятся 3 последние копии)"
+            }
+        Text(
+            text = autoBackupSubtitle,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = {
@@ -3431,6 +3520,52 @@ fun CustomEngineSettingsContent(
                 Icon(MetrolistIcons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(6.dp))
                 Text("В буфер")
+            }
+            if (latestAutoBackup != null) {
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            val raw = withContext(Dispatchers.IO) { CustomAutoBackupManager.readLatestBackup(context) }
+                            if (raw.isNullOrBlank()) {
+                                statusMessage = "Автобэкап не найден"
+                                return@launch
+                            }
+                            configStore
+                                .importFromJson(raw)
+                                .onSuccess { imported ->
+                                    yandexInput = imported.yandexToken
+                                    vkInput = imported.vkToken
+                                    geminiKeyInput = imported.geminiApiKey
+                                    statusMessage = "Восстановлено из автобэкапа (${latestAutoBackup.fileName})"
+                                }.onFailure { err ->
+                                    statusMessage = "Ошибка автобэкапа: ${err.message}"
+                                }
+                        }
+                    },
+                ) {
+                    Text("Восстановить автобэкап")
+                }
+            }
+            OutlinedButton(
+                onClick = {
+                    persistInputs()
+                    val likedSnapshot = SongLikeState.likedSongIds
+                    scope.launch {
+                        val created =
+                            withContext(Dispatchers.IO) {
+                                CustomAutoBackupManager.createBackupNow(context, configStore, likedSnapshot)
+                            }
+                        autoBackups = withContext(Dispatchers.IO) { CustomAutoBackupManager.listBackups(context) }
+                        statusMessage =
+                            if (created != null) {
+                                "Автобэкап создан (${created.fileName})"
+                            } else {
+                                "Не удалось создать автобэкап"
+                            }
+                    }
+                },
+            ) {
+                Text("Автобэкап сейчас")
             }
         }
 
