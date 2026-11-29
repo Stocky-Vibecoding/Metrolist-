@@ -1724,6 +1724,7 @@ class PlayerConnection(
     }
 
     override fun onSongDisliked(songId: String) {
+        musicService?.markTrackFinalizedForDislike(songId)
         val targetSong =
             currentSong.value?.takeIf { it.id == songId }
                 ?: _queueSnapshot.value.displayedItems.firstOrNull { it.id == songId }
