@@ -1271,7 +1271,7 @@ class HybridStreamResolver(
     /** `videoId -> (provider -> failedAtMs)` с автоматическим истечением через 5 минут. */
     private val failedProvidersByVideo = ConcurrentHashMap<String, ConcurrentHashMap<String, Long>>()
     private val preResolvedCache = ConcurrentHashMap<String, PreResolvedEntry>()
-    private val preResolvingIds = ConcurrentHashMap.newKeySet<String>()
+    private val inFlightPreResolves = ConcurrentHashMap<String, CompletableDeferred<PlaybackResource?>>()
     private val vkVariantIndexByVideo = ConcurrentHashMap<String, Int>()
     private val lastResolvedVkAudioKeyByVideo = ConcurrentHashMap<String, String>()
     private val bypassAudioCacheIds = ConcurrentHashMap.newKeySet<String>()
