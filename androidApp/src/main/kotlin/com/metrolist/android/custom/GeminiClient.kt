@@ -288,27 +288,38 @@ class GeminiClient(
         }
     }
 
-    /** В приоритете — самые быстрые и свежие доступные Flash / Flash-Lite модели, Pro и Gemma строго в резерве. */
+    /** Возвращает активные кулдауны моделей (модель -> оставшиеся секунды) для диагностики в настройках. */
+    fun activeCooldownsSec(): Map<String, Long> {
+        val now = System.currentTimeMillis()
+        return cooldownUntilMs.entries
+            .mapNotNull { (model, until) ->
+                val remSec = ((until - now) / 1_000L)
+                if (remSec > 0L) model to remSec else null
+            }.sortedByDescending { it.second }
+            .toMap()
+    }
+
+    /** В приоритете — ВСЕ flash-lite (500 RPD / 15 RPM) строго выше обычных flash (20 RPD / 5 RPM), затем pro, затем gemma-3. */
     private fun modelPriority(name: String): Int {
         val lower = name.lowercase()
         return when {
             lower == "gemini-3.5-flash-lite" || lower == "gemini-3.1-flash-lite" -> 1
             lower.startsWith("gemini-3") && lower.contains("flash-lite") && !lower.contains("preview") -> 2
-            lower == "gemini-3.5-flash" || lower == "gemini-3.1-flash" -> 3
-            lower.startsWith("gemini-3") && lower.contains("flash") && !lower.contains("preview") -> 4
-            lower == "gemini-2.5-flash-lite" -> 5
-            lower == "gemini-2.5-flash" -> 6
-            lower.startsWith("gemini-3") && lower.contains("flash-lite") -> 7
-            lower.startsWith("gemini-3") && lower.contains("flash") -> 8
-            lower == "gemini-2.0-flash-lite" -> 9
-            lower == "gemini-2.0-flash" -> 10
-            lower.contains("flash-lite") -> 11
-            lower.contains("flash") -> 12
-            lower.contains("2.5-pro") -> 16
-            lower.contains("pro") -> 18
-            lower.startsWith("gemma-3-27b") -> 22
-            lower.startsWith("gemma-3-12b") -> 23
-            lower.startsWith("gemma-3-") -> 24
+            lower == "gemini-2.5-flash-lite" -> 3
+            lower.startsWith("gemini-3") && lower.contains("flash-lite") -> 4
+            lower == "gemini-2.0-flash-lite" -> 5
+            lower.contains("flash-lite") -> 6
+            lower == "gemini-3.5-flash" || lower == "gemini-3.1-flash" -> 10
+            lower.startsWith("gemini-3") && lower.contains("flash") && !lower.contains("preview") -> 11
+            lower == "gemini-2.5-flash" -> 12
+            lower.startsWith("gemini-3") && lower.contains("flash") -> 13
+            lower == "gemini-2.0-flash" -> 14
+            lower.contains("flash") -> 15
+            lower.contains("2.5-pro") -> 20
+            lower.contains("pro") -> 22
+            lower.startsWith("gemma-3-27b") -> 25
+            lower.startsWith("gemma-3-12b") -> 26
+            lower.startsWith("gemma-3-") -> 27
             else -> 30
         }
     }
@@ -381,6 +392,8 @@ class GeminiClient(
                         Log.w(TAG, "Network error on $model: ${err.message}")
                         break
                     }
+
+                GeminiUsageTracker.recordRequest(model = model, httpCode = response.code)
 
                 when {
                     response.isSuccess -> {
