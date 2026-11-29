@@ -142,11 +142,16 @@ import com.metrolist.shared.state.SongLikeState
 import com.metrolist.shared.ui.components.images.AsyncImage
 import com.metrolist.shared.ui.icons.MetrolistIcons
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -155,10 +160,54 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLDecoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
+
+private object WaveRoadWarmupRunner {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val _progress = MutableStateFlow(WaveWarmupProgress(done = 0, total = 0, isRunning = false))
+    val progress: StateFlow<WaveWarmupProgress> = _progress.asStateFlow()
+
+    @Volatile
+    private var job: Job? = null
+
+    fun start(
+        engine: AiWaveEngine,
+        targetCount: Int = 28,
+        onFinished: (Result<Int>) -> Unit = {},
+    ) {
+        if (job?.isActive == true) return
+        job =
+            scope.launch {
+                try {
+                    val res =
+                        engine.warmWaveForRoad(targetCount = targetCount) { p ->
+                            _progress.value = p
+                        }
+                    withContext(Dispatchers.Main) { onFinished(res) }
+                } catch (e: CancellationException) {
+                    _progress.value = WaveWarmupProgress(done = 0, total = 0, isRunning = false)
+                    throw e
+                } catch (e: Exception) {
+                    _progress.value = WaveWarmupProgress(done = 0, total = 0, isRunning = false)
+                    withContext(Dispatchers.Main) { onFinished(Result.failure(e)) }
+                } finally {
+                    job = null
+                }
+            }
+    }
+
+    fun cancel() {
+        job?.cancel()
+        job = null
+        _progress.value = WaveWarmupProgress(done = 0, total = 0, isRunning = false)
+    }
+}
 
 private const val VK_WEB_LOGIN_URL = "https://m.vk.ru/audio"
 private const val YANDEX_OAUTH_URL =
