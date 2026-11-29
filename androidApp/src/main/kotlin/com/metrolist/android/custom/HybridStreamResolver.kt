@@ -1658,24 +1658,32 @@ class HybridStreamResolver(
         return configStore.getTrackSourceOverride(song.id, artist, title) != TrackSourcePreference.AUTO
     }
 
-    private suspend fun preResolveInternal(song: SongItem) {
+    private suspend fun preResolveInternal(song: SongItem): PlaybackResource? {
         val videoId = song.id
-        if (videoId.isBlank()) return
-        if (CustomMediaCacheManager.hasLocalFile(videoId)) return
+        if (videoId.isBlank()) return null
+        if (CustomMediaCacheManager.hasLocalFile(videoId)) return null
         val cfg = configStore.current
-        if (!cfg.hybridResolverEnabled) return
-        if (song.isLocal || song.isUploaded || song.isPodcast || song.isLive) return
+        if (!cfg.hybridResolverEnabled) return null
+        if (song.isLocal || song.isUploaded || song.isPodcast || song.isLive) return null
+
+        val artist = (song.canonicalArtists ?: song.artists).joinToString(", ") { it.name }.trim()
+        val title = (song.canonicalTitle ?: song.title).trim()
+        val manualPref = configStore.getTrackSourceOverride(videoId = videoId, artist = artist, title = title)
+        if (manualPref == TrackSourcePreference.YTM) return null
 
         val now = System.currentTimeMillis()
-        preResolvedCache[videoId]?.takeIf { it.expiresAtMs > now }?.let { return }
-        if (!preResolvingIds.add(videoId)) return
+        preResolvedCache[videoId]
+            ?.takeIf { it.expiresAtMs > now && it.sourcePref == manualPref }
+            ?.let { return it.resource }
 
+        val newDeferred = CompletableDeferred<PlaybackResource?>()
+        val existingDeferred = inFlightPreResolves.putIfAbsent(videoId, newDeferred)
+        if (existingDeferred != null) {
+            return existingDeferred.await()
+        }
+
+        var resultResource: PlaybackResource? = null
         try {
-            val artist = (song.canonicalArtists ?: song.artists).joinToString(", ") { it.name }.trim()
-            val title = (song.canonicalTitle ?: song.title).trim()
-            val manualPref = configStore.getTrackSourceOverride(videoId = videoId, artist = artist, title = title)
-            if (manualPref == TrackSourcePreference.YTM) return
-
             // Для зарубежного трека в AUTO — прогреваем Deezer-эталон и YTM ID (если карточка dz_)
             val isForeignAuto =
                 manualPref == TrackSourcePreference.AUTO &&
@@ -1711,10 +1719,10 @@ class HybridStreamResolver(
                 if (videoId.startsWith("dz_")) {
                     resolveYouTubeFallbackId(videoId, song)
                 }
-                return
+                return null
             }
 
-            if (cfg.yandexToken.isBlank() && cfg.vkToken.isBlank()) return
+            if (cfg.yandexToken.isBlank() && cfg.vkToken.isBlank()) return null
 
             val resolved =
                 tryResolveCustom(
@@ -1737,10 +1745,13 @@ class HybridStreamResolver(
                         sourcePref = manualPref,
                         expiresAtMs = System.currentTimeMillis() + PRE_RESOLVE_TTL_MS,
                     )
+                resultResource = resolved
                 Log.d(TAG, "Pre-resolved next track: $artist - $title via ${resolved.clientName}")
             }
+            return resultResource
         } finally {
-            preResolvingIds.remove(videoId)
+            newDeferred.complete(resultResource)
+            inFlightPreResolves.remove(videoId, newDeferred)
         }
     }
 
