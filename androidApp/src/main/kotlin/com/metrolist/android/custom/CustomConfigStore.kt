@@ -472,6 +472,33 @@ class CustomConfigStore(
         }
     }
 
+    fun recordArtistReaction(
+        artist: String,
+        reaction: TrackReactionType,
+    ) {
+        val names = splitArtistNames(artist)
+        if (names.isEmpty()) return
+        val now = System.currentTimeMillis()
+        update { cfg ->
+            val nextStats = cfg.localArtistStats.toMutableMap()
+            names.forEach { singleName ->
+                val norm = buildArtistKey(singleName)
+                if (norm.isNotBlank()) {
+                    val prev = nextStats[norm] ?: LocalArtistStat(displayName = singleName)
+                    val nextGradient = (prev.gradientScore + reaction.weight).coerceIn(-25.0, 120.0)
+                    val nextLastPlayed = if (reaction.weight > 0.0) maxOf(prev.lastPlayedMs, now) else prev.lastPlayedMs
+                    nextStats[norm] =
+                        prev.copy(
+                            displayName = prev.displayName.ifBlank { singleName },
+                            lastPlayedMs = nextLastPlayed,
+                            gradientScore = nextGradient,
+                        )
+                }
+            }
+            cfg.copy(localArtistStats = trimArtistStats(nextStats))
+        }
+    }
+
     fun isTrackInRecentCooldown(
         artist: String,
         title: String,
@@ -489,8 +516,9 @@ class CustomConfigStore(
         val combined = LinkedHashMap<String, Pair<String, Double>>()
 
         cfg.localArtistStats.forEach { (norm, stat) ->
-            if (cfg.artistReputation[norm]?.isAutoMuted == true) return@forEach
-            val score = stat.rankScore(now)
+            val rep = cfg.artistReputation[norm]
+            if (rep?.isAutoMuted == true) return@forEach
+            val score = WaveTasteModel.computeArtistScore(stat, rep, now)
             if (score > 0.0) {
                 combined[norm] = stat.displayName.ifBlank { norm } to score
             }
