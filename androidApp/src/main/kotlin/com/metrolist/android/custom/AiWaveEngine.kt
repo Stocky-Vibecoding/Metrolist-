@@ -13,6 +13,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,7 +24,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.text.SimpleDateFormat
-import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -37,11 +38,19 @@ data class InstantWaveStarter(
     val isFromSavedWave: Boolean,
 )
 
+data class WaveWarmupProgress(
+    val done: Int,
+    val total: Int,
+    val currentTitle: String = "",
+    val isRunning: Boolean = false,
+)
+
 private data class StructuredTasteProfile(
     val coreRecentTracks: List<String>,
     val topArtists: List<String>,
     val extraContextTracks: List<String>,
     val sessionPositiveTracks: List<String>,
+    val graphNeighborHints: List<String> = emptyList(),
 ) {
     val isNotEmpty: Boolean
         get() =
@@ -71,6 +80,7 @@ class AiWaveEngine(
     private val waveMutex = Mutex()
     private val sessionSkippedUntilMs = ConcurrentHashMap<String, Long>()
     private val sessionSkippedLabels = ConcurrentHashMap<String, String>()
+    private val recentDislikedSongIds = ConcurrentHashMap<String, Long>()
     private val sessionPositiveLabels = ArrayDeque<String>()
     private val sessionLock = Any()
 
@@ -79,6 +89,10 @@ class AiWaveEngine(
 
     @Volatile
     private var lastAutoPivotMs: Long = 0L
+
+    @Volatile
+    var isEarlyBatchPending: Boolean = false
+        private set
 
     private val _isGeneratingWave = MutableStateFlow(false)
     val isGeneratingWave: StateFlow<Boolean> = _isGeneratingWave.asStateFlow()
