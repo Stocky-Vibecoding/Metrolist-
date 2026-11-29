@@ -2574,6 +2574,57 @@ private fun WaveFilterSheetContent(
             }
         }
 
+        HorizontalDivider()
+
+        if (warmupProgress.isRunning) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "Прогрев в дорогу: ${warmupProgress.done}/${warmupProgress.total}",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    TextButton(onClick = onCancelWarmup) {
+                        Text("Отмена")
+                    }
+                }
+                val fraction =
+                    if (warmupProgress.total > 0) {
+                        (warmupProgress.done.toFloat() / warmupProgress.total.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
+                LinearProgressIndicator(
+                    progress = { fraction },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (warmupProgress.currentTitle.isNotBlank()) {
+                    Text(
+                        text = warmupProgress.currentTitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        } else {
+            OutlinedButton(
+                enabled = !isGenerating,
+                onClick = onStartWarmup,
+                modifier = Modifier.fillMaxWidth().height(46.dp),
+            ) {
+                Icon(MetrolistIcons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Прогреть волну в дорогу (28 треков)")
+            }
+        }
+
         Spacer(modifier = Modifier.height(16.dp))
     }
 }
