@@ -918,7 +918,8 @@ class CustomConfigStore(
                         .put("p", stat.plays)
                         .put("c", stat.completes)
                         .put("l", stat.likes)
-                        .put("t", stat.lastPlayedMs),
+                        .put("t", stat.lastPlayedMs)
+                        .put("g", stat.gradientScore),
                 )
             }
             put("localArtistStats", artistStatsObj)
@@ -934,6 +935,16 @@ class CustomConfigStore(
             val learnedCensObj = JSONObject()
             cfg.learnedCensoredArtists.forEach { (k, cnt) -> learnedCensObj.put(k, cnt) }
             put("learnedCensoredArtists", learnedCensObj)
+
+            if (includeCensorshipCache) {
+                val censCacheObj = JSONObject()
+                censorshipPrefs.all.forEach { (k, v) ->
+                    if (k.isNotBlank() && v is Boolean) {
+                        censCacheObj.put(k, v)
+                    }
+                }
+                put("censorshipCache", censCacheObj)
+            }
         }
 
     private fun fromJson(obj: JSONObject): CustomAppConfig {
