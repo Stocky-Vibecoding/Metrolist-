@@ -760,49 +760,80 @@ class CustomCatalogProvider(
 
                 val albumIds =
                     buildList {
-                        for (i in 0 until minOf(albumIdsArr.length(), limit)) {
+                        for (i in 0 until minOf(albumIdsArr.length(), maxOf(limit, 16))) {
                             val id = albumIdsArr.optString(i).trim()
                             if (id.isNotBlank()) add(id)
                         }
                     }
                 if (albumIds.isEmpty()) return@withContext emptyList()
 
-                val albumsBody =
-                    postForm(
-                        url = "${yandexApiBase()}/albums",
-                        formBody = "album-ids=${CustomHttp.urlEncode(albumIds.joinToString(","))}",
-                        headers = headers,
-                    ) ?: return@withContext emptyList()
+                val expanded = mutableListOf<ExternalCatalogTrack>()
+                val seenIds = HashSet<String>()
+                for (chunk in albumIds.take(18).chunked(4)) {
+                    if (expanded.size >= limit) break
+                    val batchTracks =
+                        coroutineScope {
+                            chunk.map { albId ->
+                                async(Dispatchers.IO) {
+                                    try {
+                                        val albResp =
+                                            CustomHttp.get(
+                                                url = "${yandexApiBase()}/albums/$albId/with-tracks",
+                                                headers = headers,
+                                                timeoutMs = 5_000,
+                                            )
+                                        if (!albResp.isSuccess) return@async emptyList<ExternalCatalogTrack>()
+                                        val resultObj = JSONObject(albResp.body).optJSONObject("result") ?: return@async emptyList()
+                                        val albTitle = resultObj.optString("title").trim()
+                                        val albType = resultObj.optString("type").trim()
+                                        if (WaveQualityValidator.isReissueOrCompilationAlbum(albTitle, albType)) {
+                                            return@async emptyList()
+                                        }
+                                        val rawDate = resultObj.optString("releaseDate").trim()
+                                        val albYear =
+                                            resultObj.optInt("year", 0).takeIf { it in 1900..2100 }
+                                                ?: rawDate.takeIf { it.length >= 4 }?.take(4)?.toIntOrNull()?.takeIf { it in 1900..2100 }
+                                        val albDateMs = parseIsoDateMs(rawDate)
+                                        val albCover = formatYandexCover(resultObj.optString("coverUri"))
+                                        val volumes = resultObj.optJSONArray("volumes") ?: return@async emptyList()
 
-                val albumsArr = JSONObject(albumsBody).optJSONArray("result") ?: return@withContext emptyList()
-                buildList {
-                    for (i in 0 until albumsArr.length()) {
-                        val obj = albumsArr.optJSONObject(i) ?: continue
-                        val id = obj.optString("id").trim()
-                        val title = obj.optString("title").trim()
-                        if (id.isBlank() || title.isBlank()) continue
-                        val artist = parseYandexArtists(obj.optJSONArray("artists"))
-                        val cover = formatYandexCover(obj.optString("coverUri"))
-                        val explicit = obj.optString("contentWarning").equals("explicit", ignoreCase = true)
-                        val rawDate = obj.optString("releaseDate").trim()
-                        val relYear =
-                            obj.optInt("year", 0).takeIf { it in 1900..2100 }
-                                ?: rawDate.takeIf { it.length >= 4 }?.take(4)?.toIntOrNull()?.takeIf { it in 1900..2100 }
-                        val relDateMs = parseIsoDateMs(rawDate)
-                        add(
-                            ExternalCatalogTrack(
-                                source = "yandex",
-                                externalId = "ym_alb_$id",
-                                artist = artist,
-                                title = title,
-                                coverUrl = cover,
-                                isExplicit = explicit,
-                                releaseYear = relYear,
-                                releaseDateMs = relDateMs,
-                            ),
-                        )
+                                        val picked = mutableListOf<ExternalCatalogTrack>()
+                                        for (v in 0 until volumes.length()) {
+                                            if (picked.size >= 2) break
+                                            val vol = volumes.optJSONArray(v) ?: continue
+                                            for (t in 0 until vol.length()) {
+                                                if (picked.size >= 2) break
+                                                val trObj = vol.optJSONObject(t) ?: continue
+                                                val parsed = parseYandexTrack(trObj) ?: continue
+                                                if (parsed.durationSec != null && parsed.durationSec < 60L) continue
+                                                val enriched =
+                                                    parsed.copy(
+                                                        coverUrl = parsed.coverUrl ?: albCover,
+                                                        releaseYear = parsed.releaseYear ?: albYear,
+                                                        releaseDateMs = parsed.releaseDateMs ?: albDateMs,
+                                                    )
+                                                if (WaveQualityValidator.isRealCatalogTrack(enriched)) {
+                                                    picked.add(enriched)
+                                                }
+                                            }
+                                        }
+                                        picked
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Exception) {
+                                        emptyList()
+                                    }
+                                }
+                            }.awaitAll().flatten()
+                        }
+                    for (tr in batchTracks) {
+                        if (expanded.size >= limit) break
+                        if (seenIds.add(tr.externalId)) {
+                            expanded.add(tr)
+                        }
                     }
                 }
+                expanded
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
