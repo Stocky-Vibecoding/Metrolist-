@@ -23,9 +23,12 @@ import coil3.ImageLoader
 import coil3.SingletonImageLoader
 import com.metrolist.android.backup.BackupRestoreManager
 import com.metrolist.android.custom.CustomAuthWebViewHelper
+import com.metrolist.android.custom.CustomAutoBackupManager
 import com.metrolist.android.custom.CustomCatalogProvider
+import com.metrolist.android.custom.CustomConfigStore
 import com.metrolist.android.custom.CustomMediaCacheManager
 import com.metrolist.android.custom.ExternalCatalogTrack
+import com.metrolist.android.custom.GeminiUsageTracker
 import com.metrolist.android.deviceconnect.AndroidDeviceConnect
 import com.metrolist.android.di.appModule
 import com.metrolist.android.locale.AppLocale
