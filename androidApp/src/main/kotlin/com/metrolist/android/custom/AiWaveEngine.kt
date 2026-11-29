@@ -1602,7 +1602,7 @@ class AiWaveEngine(
             cfg.localArtistStats.forEach { (norm, stat) ->
                 val rep = cfg.artistReputation[norm]
                 if (rep?.isAutoMuted == true || rep?.isLowWeight == true) return@forEach
-                artistScores[norm] = (artistScores[norm] ?: 0.0) + stat.rankScore(now)
+                artistScores[norm] = (artistScores[norm] ?: 0.0) + WaveTasteModel.computeArtistScore(stat, rep, now)
                 artistDisplayNames.putIfAbsent(norm, stat.displayName)
             }
 
@@ -1689,11 +1689,56 @@ class AiWaveEngine(
 
             val sessionPositives = synchronized(sessionLock) { sessionPositiveLabels.take(5) }
 
+            // «Лестница открытий»: собираем соседей по графу из Last.fm similar + фитов дослушанных треков
+            val graphNeighbors = LinkedHashSet<String>()
+            val coreNormSet = topArtists.mapTo(HashSet()) { CustomConfigStore.buildArtistKey(it) }
+            sessionPositives.forEach { label ->
+                val rawArtistPart = label.substringBefore(" — ", "").trim()
+                val split = CustomConfigStore.splitArtistNames(rawArtistPart)
+                if (split.size > 1) {
+                    split.drop(1).forEach { featArtist ->
+                        val k = CustomConfigStore.buildArtistKey(featArtist)
+                        if (k.isNotBlank() && k !in coreNormSet && !configStore.isArtistAutoMuted(featArtist)) {
+                            graphNeighbors.add(featArtist)
+                        }
+                    }
+                }
+            }
+            val lastFmKey = cfg.lastFmApiKey.trim()
+            if (lastFmKey.isNotBlank()) {
+                val seedForGraph =
+                    (
+                        sessionPositives.mapNotNull { it.substringBefore(" — ", "").trim().takeIf(String::isNotBlank) } +
+                            topArtists.shuffled().take(3)
+                    ).distinct().take(3)
+                try {
+                    withTimeoutOrNull(1_800L) {
+                        coroutineScope {
+                            seedForGraph
+                                .map { anchor ->
+                                    async(Dispatchers.IO) { fetchLastFmSimilarArtists(lastFmKey, anchor, limit = 5) }
+                                }.awaitAll()
+                                .flatten()
+                                .forEach { sim ->
+                                    val k = CustomConfigStore.buildArtistKey(sim)
+                                    if (k.isNotBlank() && k !in coreNormSet && !configStore.isArtistAutoMuted(sim)) {
+                                        graphNeighbors.add(sim)
+                                    }
+                                }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                }
+            }
+
             StructuredTasteProfile(
                 coreRecentTracks = coreRecent.take(14),
                 topArtists = topArtists,
                 extraContextTracks = extraContextPool,
                 sessionPositiveTracks = sessionPositives,
+                graphNeighborHints = graphNeighbors.take(12),
             )
         }
 
