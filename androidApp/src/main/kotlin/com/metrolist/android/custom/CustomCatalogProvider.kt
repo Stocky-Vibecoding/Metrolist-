@@ -214,6 +214,7 @@ class CustomCatalogProvider(
             fun addUnique(items: List<ExternalCatalogTrack>) {
                 for (item in items) {
                     if (combined.size >= limit) break
+                    if (!WaveQualityValidator.isRealCatalogTrack(item)) continue
                     val key = CustomConfigStore.buildTrackKey(item.artist, item.title).ifBlank { item.externalId }
                     if (key.isNotBlank() && seen.add(key)) {
                         combined.add(item)
