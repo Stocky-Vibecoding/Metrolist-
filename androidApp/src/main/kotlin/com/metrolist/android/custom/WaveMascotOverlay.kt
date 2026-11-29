@@ -469,6 +469,8 @@ fun LastFmLoginDialog(
                             onClick = {
                                 Settings.shared.lastFmSession = ""
                                 Settings.shared.lastFmUsername = ""
+                                Settings.shared.lastFmEnabled = false
+                                Settings.shared.lastFmActivityEnabled = false
                                 Settings.shared.lastFmSessionExpired = false
                                 configStore.update { it.copy(lastFmUsername = "") }
                                 onDismiss()
