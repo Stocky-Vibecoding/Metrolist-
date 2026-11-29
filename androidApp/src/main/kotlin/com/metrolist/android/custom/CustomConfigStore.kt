@@ -110,18 +110,10 @@ data class LocalArtistStat(
     val completes: Int = 0,
     val likes: Int = 0,
     val lastPlayedMs: Long = 0L,
+    val gradientScore: Double = 0.0,
 ) {
-    fun rankScore(nowMs: Long = System.currentTimeMillis()): Double {
-        val recencyDays = ((nowMs - lastPlayedMs).coerceAtLeast(0L)).toDouble() / (24.0 * 3600.0 * 1000.0)
-        val recencyBoost =
-            when {
-                lastPlayedMs <= 0L -> 0.0
-                recencyDays <= 7.0 -> 8.0
-                recencyDays <= 30.0 -> 4.0
-                else -> 1.0
-            }
-        return plays * 1.0 + completes * 2.5 + likes * 4.0 + recencyBoost
-    }
+    fun rankScore(nowMs: Long = System.currentTimeMillis()): Double =
+        WaveTasteModel.computeArtistScore(this, null, nowMs)
 }
 
 enum class WaveCharacter(
