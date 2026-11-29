@@ -1418,11 +1418,22 @@ fun WaveHomeScreen(
             WaveFilterSheetContent(
                 config = cfg,
                 isGenerating = isGenerating,
+                warmupProgress = warmupProgress,
                 onUpdate = { transform -> configStore.update(transform) },
                 onApplyOrRefresh = {
                     showWaveSettingsSheet = false
                     regenerateWave()
                 },
+                onStartWarmup = {
+                    WaveRoadWarmupRunner.start(aiWaveEngine, targetCount = 28) { res ->
+                        res.onSuccess { count ->
+                            Toast.makeText(context, "Прогрето в кэш: $count треков", Toast.LENGTH_SHORT).show()
+                        }.onFailure { err ->
+                            Toast.makeText(context, err.message ?: "Не удалось прогреть волну", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
+                onCancelWarmup = { WaveRoadWarmupRunner.cancel() },
             )
         }
     }
