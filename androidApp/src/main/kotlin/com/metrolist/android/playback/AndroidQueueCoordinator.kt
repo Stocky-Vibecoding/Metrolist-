@@ -793,6 +793,17 @@ internal class AndroidQueueCoordinator(
         return additions.isNotEmpty()
     }
 
+    fun replaceUpcomingWaveQueue(songs: List<SongItem>) {
+        if (songs.isEmpty()) return
+        autoLoadMoreJob?.cancel()
+        autoLoadMoreJob = null
+        transitions.cancelNextTrackPreload()
+        player.replaceUpcomingQueue(songs)
+        queuedSongIds.clear()
+        queuedSongIds.addAll(player.songQueue.value.map(SongItem::id))
+        onSave()
+    }
+
     fun observeAutoLoadMore() {
         scope.launch {
             combine(repeatMode, player.songQueue) { mode, _ -> mode }.collect { mode ->
@@ -826,18 +837,22 @@ internal class AndroidQueueCoordinator(
                 repeatMode,
             ) { currentIndex, queue, repeatMode ->
                 val remaining = (queue.size - 1 - currentIndex).coerceAtLeast(0)
+                val waveEngine = AiWaveEngine.sharedInstance
+                val waveBusy = waveEngine != null && (waveEngine.isGeneratingWave.value || waveEngine.isEarlyBatchPending)
                 val shouldRefillWave =
                     isMyWaveQueue() &&
+                        !waveBusy &&
                         repeatMode == Player.REPEAT_MODE_OFF &&
                         queue.isNotEmpty() &&
                         remaining <= WAVE_REFILL_REMAINING_THRESHOLD
                 val shouldContinueSingleTrack =
                     !isMyWaveQueue() &&
+                        !waveBusy &&
                         playlistPage?.hasMore != true &&
                         repeatMode == Player.REPEAT_MODE_OFF &&
                         queue.size in 1..2 &&
                         currentIndex == queue.lastIndex &&
-                        AiWaveEngine.sharedInstance != null
+                        waveEngine != null
                 AutoLoadMoreTrigger(
                     sessionId = queueSessionId,
                     currentIndex = currentIndex,
@@ -867,6 +882,10 @@ internal class AndroidQueueCoordinator(
     fun scheduleAutoLoadMore(trigger: AutoLoadMoreTrigger) {
         if (!PlaybackNetworkStateStore.current.connected && !isMyWaveQueue()) return
         if (!trigger.shouldLoadMore) return
+        val waveEngine = AiWaveEngine.sharedInstance
+        if (isMyWaveQueue() && waveEngine != null && (waveEngine.isGeneratingWave.value || waveEngine.isEarlyBatchPending)) {
+            return
+        }
         val currentSongId = trigger.currentSongId ?: return
         if (lastAutoLoadedSongId == currentSongId && !isMyWaveQueue()) return
         if (autoLoadMoreJob?.isActive == true) return
