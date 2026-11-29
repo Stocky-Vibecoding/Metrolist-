@@ -67,7 +67,7 @@ internal class AndroidQueueCoordinator(
     companion object {
         private const val TAG = "MusicService"
         private const val MAX_RADIO_CONTINUATION_PAGES = 10
-        private const val WAVE_REFILL_REMAINING_THRESHOLD = 3
+        private const val WAVE_REFILL_REMAINING_THRESHOLD = 2
     }
 
     lateinit var transitions: AndroidQueueTransitions
