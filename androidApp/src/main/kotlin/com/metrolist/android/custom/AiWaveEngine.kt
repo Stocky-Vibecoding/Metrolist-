@@ -1848,8 +1848,9 @@ class AiWaveEngine(
 
             val primarySource =
                 when {
+                    isRu && isCensored && cfg.vkToken.isNotBlank() && vk != null -> "vk"
+                    isRu && cfg.yandexToken.isNotBlank() && yandex != null -> "yandex"
                     !isRu -> "ytm"
-                    isCensored && cfg.vkToken.isNotBlank() && vk != null -> "vk"
                     cfg.yandexToken.isNotBlank() && yandex != null -> "yandex"
                     cfg.vkToken.isNotBlank() && vk != null -> "vk"
                     else -> "ytm"
@@ -1906,7 +1907,7 @@ class AiWaveEngine(
 
             val effectiveRuCensored =
                 isCensored || (isRu && cfg.preferVkForExplicit && deezerTrack?.isExplicit == true)
-            val targetDur = deezerTrack?.durationSec
+            val targetDur = deezerTrack?.durationSec ?: prefetchedYandex?.durationSec
             val hdCover = deezerTrack?.coverUrl
 
             // Сохраняем метаданные Яндекса (год/дату) до возможного отклонения по цензуре
@@ -1934,9 +1935,9 @@ class AiWaveEngine(
 
             val cascade: List<String> =
                 when {
-                    !isRu -> listOf("ytm", "deezer", "vk", "yandex")
-                    effectiveRuCensored -> listOf("vk", "yandex", "deezer", "ytm")
-                    else -> listOf("yandex", "vk", "deezer", "ytm")
+                    isRu && effectiveRuCensored -> listOf("vk", "yandex", "deezer", "ytm")
+                    isRu -> listOf("yandex", "vk", "deezer", "ytm")
+                    else -> listOf("ytm", "deezer", "vk", "yandex")
                 }
 
             var resolvedSong: SongItem? = null
