@@ -567,7 +567,7 @@ class PlayerConnection(
                 forceStartPlaying = true,
             )
         } else {
-            player.replaceUpcomingQueue(upcoming)
+            musicService?.replaceUpcomingWaveQueue(upcoming)
         }
     }
 
