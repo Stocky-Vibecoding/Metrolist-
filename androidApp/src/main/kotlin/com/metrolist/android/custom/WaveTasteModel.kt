@@ -1,143 +1,104 @@
 package com.metrolist.android.custom
 
 import java.util.Calendar
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.exp
 import kotlin.math.ln
 
+enum class TrackReactionType(
+    val weight: Double,
+) {
+    QUICK_SKIP_INSTANT(-2.0), // < 10 сек
+    QUICK_SKIP_EARLY(-0.8), // 10–28 сек
+    PARTIAL_LISTEN(0.3), // > 28 сек, < 75%
+    COMPLETED(1.0), // > 75%
+    ARTIST_VISIT(1.5),
+    REPLAY_OR_BACK(2.5),
+    LIKE(4.0),
+    DISLIKE(-5.0),
+}
+
 /**
- * Градиентная модель вкуса для «Моей волны»:
- * - Взвешенные реакции вместо бинарного «скип / лайк»;
- * - Time Decay (свежие 14 дней весят выше старых прослушиваний 90+ дней);
- * - Session Drift (скользящий микро-вайб последних 4–5 треков сессии);
- * - Мягкая поправка на время суток при фильтре «Любое» настроение;
- * - Промпт-слоты «Лестницы открытий» (60% граф соседей / 25% deep cuts / 15% джокеры).
+ * Улучшенная модель вкуса для «Моей волны»:
+ * - Градиентный скоринг реакций вместо бинарного лайк/скип;
+ * - Экспоненциальное затухание веса событий во времени (Time Decay, полураспад ~21 день);
+ * - Поправка на время суток для режима «Любое настроение»;
+ * - «Лестница открытий» (60% граф / 25% глубокие треки / 15% джокеры) и Session Drift.
  */
 object WaveTasteModel {
-    const val WEIGHT_FAST_SKIP_UNDER_10S = -2.0
-    const val WEIGHT_QUICK_SKIP_10_28S = -0.8
-    const val WEIGHT_COMPLETION_75 = 1.0
-    const val WEIGHT_REPLAY_OR_BACK = 2.5
-    const val WEIGHT_ARTIST_VISIT = 1.5
-    const val WEIGHT_LIKE = 4.0
-
-    private const val HALF_LIFE_DAYS = 21.0
     private const val DAY_MS = 24.0 * 3600.0 * 1000.0
+    private const val HALF_LIFE_DAYS = 21.0
     private val LN2 = ln(2.0)
 
-    private val sessionArtistDelta = ConcurrentHashMap<String, Double>()
-    private val sessionDriftLock = Any()
-    private val sessionDriftTracks = ArrayDeque<String>()
-
-    /** Экспоненциальное затухание: события 0–14 дней весят 0.63–1.0, старше 90 дней — 0.15. */
-    fun timeDecayFactor(
+    fun timeDecayMultiplier(
         lastEventMs: Long,
         nowMs: Long = System.currentTimeMillis(),
     ): Double {
         if (lastEventMs <= 0L) return 0.35
         val ageDays = ((nowMs - lastEventMs).coerceAtLeast(0L)).toDouble() / DAY_MS
-        return exp(-LN2 * ageDays / HALF_LIFE_DAYS).coerceIn(0.15, 1.0)
+        return exp(-LN2 * (ageDays / HALF_LIFE_DAYS)).coerceIn(0.18, 1.0)
     }
 
-    /** Итоговый взвешенный балл артиста с учётом Time Decay и градиентных реакций. */
-    fun computeArtistRankScore(
+    fun computeArtistScore(
         stat: LocalArtistStat,
+        reputation: ArtistReputation?,
         nowMs: Long = System.currentTimeMillis(),
     ): Double {
-        val decay = timeDecayFactor(stat.lastPlayedMs, nowMs)
-        val base =
-            stat.plays * 0.8 +
-                stat.completes * 2.4 +
-                stat.likes * 4.0 +
-                stat.weightedScore * 1.2
+        if (reputation?.isAutoMuted == true) return 0.0
+        val decay = timeDecayMultiplier(stat.lastPlayedMs, nowMs)
+        val baseScore =
+            (stat.plays * 0.9 + stat.completes * 2.4 + stat.likes * 4.0 + stat.gradientScore)
+                .coerceAtLeast(0.0)
         val recencyBonus =
             when {
                 stat.lastPlayedMs <= 0L -> 0.0
-                (nowMs - stat.lastPlayedMs) <= 7L * 24L * 3600L * 1000L -> 7.5
-                (nowMs - stat.lastPlayedMs) <= 14L * 24L * 3600L * 1000L -> 5.0
-                (nowMs - stat.lastPlayedMs) <= 30L * 24L * 3600L * 1000L -> 2.5
+                (nowMs - stat.lastPlayedMs) <= 7L * 24 * 3600 * 1000L -> 6.0
+                (nowMs - stat.lastPlayedMs) <= 21L * 24 * 3600 * 1000L -> 3.0
                 else -> 0.5
             }
-        val sessionBonus = sessionDeltaForArtist(stat.displayName)
-        return (base * decay + recencyBonus + sessionBonus).coerceAtLeast(0.0)
+        val repFactor = if (reputation?.isLowWeight == true) 0.35 else 1.0
+        return ((baseScore * decay) + recencyBonus) * repFactor
     }
 
-    fun recordSessionArtistSignal(
-        rawArtist: String,
-        weightDelta: Double,
-        trackLabel: String? = null,
-    ) {
-        if (rawArtist.isNotBlank()) {
-            CustomConfigStore.splitArtistNames(rawArtist).forEach { single ->
-                val norm = CustomConfigStore.buildArtistKey(single)
-                if (norm.isNotBlank()) {
-                    val prev = sessionArtistDelta[norm] ?: 0.0
-                    sessionArtistDelta[norm] = (prev + weightDelta).coerceIn(-6.0, 8.0)
-                }
-            }
+    fun timeOfDayVibeHint(hourOfDay: Int = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)): String =
+        when (hourOfDay) {
+            in 23..23, in 0..4 ->
+                "сейчас поздняя ночь — слегка сгладь резкие перепады, добавь глубины и ночной атмосферы (в рамках вкуса пользователя)"
+            in 5..9 ->
+                "сейчас утро — свежая, ритмичная и чистая подача без излишней тяжести"
+            in 10..17 ->
+                "сейчас день — уверенный темп, живой грув и сбалансированная динамика"
+            else ->
+                "сейчас вечер — насыщенный звук, плотный бас и выразительный вайб"
         }
-        if (weightDelta >= 1.0 && !trackLabel.isNullOrBlank()) {
-            synchronized(sessionDriftLock) {
-                sessionDriftTracks.remove(trackLabel)
-                sessionDriftTracks.addFirst(trackLabel)
-                while (sessionDriftTracks.size > 5) {
-                    sessionDriftTracks.removeLast()
-                }
-            }
-        }
-    }
 
-    fun sessionDeltaForArtist(rawArtist: String): Double {
-        if (rawArtist.isBlank() || sessionArtistDelta.isEmpty()) return 0.0
-        var sum = 0.0
-        CustomConfigStore.splitArtistNames(rawArtist).forEach { single ->
-            val norm = CustomConfigStore.buildArtistKey(single)
-            sum += sessionArtistDelta[norm] ?: 0.0
-        }
-        return sum
-    }
-
-    fun currentSessionDriftTracks(): List<String> =
-        synchronized(sessionDriftLock) { sessionDriftTracks.toList() }
-
-    fun resetSessionDrift() {
-        sessionArtistDelta.clear()
-        synchronized(sessionDriftLock) { sessionDriftTracks.clear() }
-    }
-
-    /** Мягкая поправка на время суток — активна только при фильтре «Любое» настроение. */
-    fun daypartVibeHint(
-        cfg: CustomAppConfig,
-        nowMs: Long = System.currentTimeMillis(),
-    ): String? {
-        if (cfg.waveMood != WaveMood.ANY) return null
-        val hour = Calendar.getInstance().apply { timeInMillis = nowMs }.get(Calendar.HOUR_OF_DAY)
-        return when (hour) {
-            in 6..11 -> "Сейчас утро — держи чистый, живой и собранный ритм без тяжёлого перегруза."
-            in 12..17 -> "Сейчас день — можно давать более плотный бит, драйв и уверенную энергию."
-            in 18..22 -> "Сейчас вечер — делай упор на насыщенную атмосферу и выразительный продакшн."
-            else -> "Сейчас поздняя ночь — смещай подачу в более ровный, глубокий и атмосферный ночной вайб."
-        }
-    }
-
-    fun isLateNight(nowMs: Long = System.currentTimeMillis()): Boolean {
-        val hour = Calendar.getInstance().apply { timeInMillis = nowMs }.get(Calendar.HOUR_OF_DAY)
-        return hour >= 23 || hour < 5
-    }
-
-    /**
-     * Формирует инструкцию «Лестницы открытий» для промпта Gemini:
-     * даёт ощущение свежих находок без ухода в случайный мусор.
-     */
-    fun discoveryLadderPromptInstruction(character: WaveCharacter): String =
+    fun buildDiscoveryLadderDirective(character: WaveCharacter): String =
         when (character) {
             WaveCharacter.FAVORITE ->
-                "ЛЕСТНИЦА ОТКРЫТИЙ (Любимое): ~45% сильных и редких альбомных треков (deep cuts, не только топ-3 хита) от артистов ядра + ~55% прямых соседей по сцене и общим фитам."
+                "СТРУКТУРА ПАЧКИ («Любимое»): ~45% сильных и редких/альбомных треков от артистов из ядра + ~40% ближайших соседей по сцене и фитам + ~15% свежих находок того же звучания."
+
             WaveCharacter.DISCOVERY ->
-                "ЛЕСТНИЦА ОТКРЫТИЙ (Незнакомое): 100% новых открытий — ~70% прямые соседи по сцене/продюсерам/фитам (БЕЗ главных артистов из ядра) + ~30% смелые свежие джокеры из смежных микрожанров."
+                "СТРУКТУРА ПАЧКИ («Незнакомое»): 0% треков и главных артистов из ядра! ~70% прямых соседей по микросцене, общим продюсерам и фитам + ~30% свежих открытий и андерграундных находок того же вайба."
+
             WaveCharacter.POPULAR ->
-                "ЛЕСТНИЦА ОТКРЫТИЙ (Популярное): ~70% громких хитов и чартовых бэнгеров нужной сцены + ~30% ярких свежих треков близкого звучания."
+                "СТРУКТУРА ПАЧКИ («Популярное»): громкие, проверенные хиты и чартовые треки строго внутри жанров и звучания пользователя, без случайной попсы."
+
             WaveCharacter.DEFAULT ->
-                "ЛЕСТНИЦА ОТКРЫТИЙ (ОБЯЗАТЕЛЬНАЯ СТРУКТУРА ПАЧКИ): ~60% прямые соседи по музыкальной сцене (общие фиты, продюсеры, близкие артисты к дослушанным трекам) + ~25% глубокие треки знакомых артистов (deep cuts, НЕ их 3 самых заезженных хита) + ~15% свежие «джокеры» из смежных микрожанров, которые органично расширяют вкус."
+                "ЛЕСТНИЦА ОТКРЫТИЙ (ОБЯЗАТЕЛЬНО): ~60% прямые соседи по сцене/фитам/продюсерам от любимых и дослушанных треков, ~25% глубокие сильные треки знакомых артистов (НЕ их заезженные топ-3 хита), ~15% смелые «джокеры» из смежных микрожанров, которые органично впишутся в поток."
         }
+
+    fun buildSessionDriftHint(
+        recentPositives: List<String>,
+        recentQuickSkips: List<String>,
+        pivotVibe: Boolean,
+    ): String? {
+        if (pivotVibe) return null
+        val parts = mutableListOf<String>()
+        if (recentPositives.isNotEmpty()) {
+            parts.add("в этой сессии зашли до конца (держи близкий темп, плотность баса и подачу): ${recentPositives.take(5).joinToString("; ")}")
+        }
+        if (recentQuickSkips.isNotEmpty()) {
+            parts.add("быстро пролистали (уводи звук подальше от них): ${recentQuickSkips.take(4).joinToString("; ")}")
+        }
+        return parts.takeIf { it.isNotEmpty() }?.joinToString(" | ")
+    }
 }
