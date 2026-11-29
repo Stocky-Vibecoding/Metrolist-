@@ -1790,6 +1790,9 @@ private fun LiveMascotVideoLayer(
     }
 
     LaunchedEffect(shouldRenderVideo) {
+        if (shouldRenderVideo && exoPlayer.playbackState == Player.STATE_IDLE && exoPlayer.mediaItemCount > 0) {
+            exoPlayer.prepare()
+        }
         exoPlayer.playWhenReady = shouldRenderVideo
     }
 
