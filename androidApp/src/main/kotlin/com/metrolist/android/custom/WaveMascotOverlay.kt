@@ -2892,22 +2892,6 @@ fun CustomEngineSettingsContent(
             checked = cfg.useWaveAsHome,
             onCheckedChange = { v -> configStore.update { it.copy(useWaveAsHome = v) } },
         )
-        SettingSwitchRow(
-            title = "Кроссфейд в «Моей волне» (плавный переход)",
-            checked = cfg.waveCrossfadeEnabled,
-            onCheckedChange = { v -> configStore.update { it.copy(waveCrossfadeEnabled = v) } },
-        )
-        if (cfg.waveCrossfadeEnabled) {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(2, 3, 4).forEach { sec ->
-                    FilterChip(
-                        selected = cfg.waveCrossfadeDurationSec == sec,
-                        onClick = { configStore.update { it.copy(waveCrossfadeDurationSec = sec) } },
-                        label = { Text("$sec с", maxLines = 1) },
-                    )
-                }
-            }
-        }
 
         FilterGroupTitle("Треков в ИИ-плейлисте: ${cfg.aiPlaylistSize}")
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
