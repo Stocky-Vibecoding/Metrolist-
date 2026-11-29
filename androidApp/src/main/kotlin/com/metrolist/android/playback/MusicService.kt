@@ -2575,9 +2575,7 @@ class MusicService :
 
     private fun dislikeCurrentSong() {
         val song = player.currentSong.value ?: return
-        if (trackedSong?.id == song.id) {
-            trackedFinalized = true
-        }
+        markTrackFinalizedForDislike(song.id)
         AiWaveEngine.sharedInstance?.recordDislike(song)
         if (SongLikeState.isLiked(song.id)) {
             SongLikeState.toggleLike(song)
@@ -2585,9 +2583,6 @@ class MusicService :
             customConfigStore.removeLikedTrackBackup(song.id, artist, song.title)
         }
         serviceScope.launch(Dispatchers.IO) { CustomMediaCacheManager.invalidateTrack(song.id) }
-        if (queueCoordinator.isMyWaveQueue()) {
-            queueCoordinator.triggerAutoPivotInBackground()
-        }
         skipOrAdvanceAfterDislike()
         updateWidgetsNow()
     }
