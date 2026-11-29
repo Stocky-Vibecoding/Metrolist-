@@ -3050,6 +3050,64 @@ fun CustomEngineSettingsContent(
             )
         }
 
+        val cooldownsSec = remember(geminiUsage, activeModel, statusMessage) { geminiClient.activeCooldownsSec() }
+        if (geminiUsage.isNotEmpty() || cooldownsSec.isNotEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "Квоты Gemini сегодня (UTC): ${geminiUsage.sumOf { it.requestsToday }} запр.",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        TextButton(
+                            onClick = { GeminiUsageTracker.resetToday() },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        ) {
+                            Text("Сбросить", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                    geminiUsage.take(5).forEach { stat ->
+                        val shortModel = stat.model.removePrefix("gemini-").removePrefix("gemma-")
+                        val r429Tag = if (stat.hits429Today > 0) " • 429: ${stat.hits429Today}" else ""
+                        Text(
+                            text = "• $shortModel: ${stat.requestsToday} / ${stat.rpdLimit} RPD$r429Tag",
+                            style = MaterialTheme.typography.bodySmall,
+                            color =
+                                if (stat.hits429Today > 0 || stat.requestsToday >= stat.rpdLimit) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                        )
+                    }
+                    if (cooldownsSec.isNotEmpty()) {
+                        val cdLine =
+                            cooldownsSec.entries.take(3).joinToString(", ") { (m, sec) ->
+                                "${m.removePrefix("gemini-").removePrefix("gemma-")} (${sec}с)"
+                            }
+                        Text(
+                            text = "Кулдаун: $cdLine",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            }
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
