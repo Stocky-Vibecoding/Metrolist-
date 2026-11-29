@@ -1415,9 +1415,6 @@ class AiWaveEngine(
                 appendLine("Эпоха: ${cfg.waveEra.promptHint}.")
                 appendLine("Язык: ${cfg.waveLanguage.promptHint}.")
                 appendLine("Настроение: ${cfg.waveMood.promptHint}.")
-                if (cfg.waveMood == WaveMood.ANY) {
-                    appendLine("Время суток: ${WaveTasteModel.timeOfDayVibeHint()}.")
-                }
             }
 
             if (pivotVibe) {
