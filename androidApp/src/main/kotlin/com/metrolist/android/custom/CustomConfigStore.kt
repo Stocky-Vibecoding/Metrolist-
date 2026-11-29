@@ -245,8 +245,10 @@ class CustomConfigStore(
         get() = _config.value
 
     init {
+        sharedInstance = this
         CustomMascotAssets.init(appContext)
         CustomMediaCacheManager.init(appContext)
+        GeminiUsageTracker.init(appContext)
         CustomCatalogProvider.bindHomeShelvesBridge(this)
         syncLocalProfileBridge(_config.value)
         syncLearnedCensorship(_config.value)
