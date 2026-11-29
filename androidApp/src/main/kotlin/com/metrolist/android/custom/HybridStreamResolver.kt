@@ -2085,6 +2085,10 @@ class HybridStreamResolver(
                 hdCoverUrl = bestCover,
             )
 
+            if (!isPreResolve && !forSystemDownload && resolved.clientName == "vk" && (localCensored || yandexCensorshipDetected)) {
+                MascotEventPhrases.emit(MascotEventType.VK_CENSORSHIP_BYPASS)
+            }
+
             return PlaybackResource(
                 videoId = videoId,
                 url = resolved.url,
@@ -2105,6 +2109,14 @@ class HybridStreamResolver(
     }
 
     private suspend fun resolveDirectForCacheInternal(song: SongItem): PlaybackResource? {
+        // Сначала делаем peek из preResolvedCache (без удаления!), чтобы не дёргать VK/Яндекс повторно
+        val now = System.currentTimeMillis()
+        preResolvedCache[song.id]
+            ?.takeIf { it.expiresAtMs > now }
+            ?.resource
+            ?.takeIf { !it.isSabr && it.url.startsWith("http") && !it.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true) }
+            ?.let { return it }
+
         val artist = (song.canonicalArtists ?: song.artists).joinToString(", ") { it.name }.trim()
         val title = (song.canonicalTitle ?: song.title).trim()
         val isForeign = !LocalCensorshipAdvisor.isRussianTrack(artist, title) && !configStore.isArtistLearnedCensored(artist)
