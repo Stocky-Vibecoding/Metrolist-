@@ -178,14 +178,26 @@ class AiWaveEngine(
             cfg.waveEra.takeIf { it != WaveEra.ANY }?.name,
         ).joinToString("_").ifBlank { "DEFAULT" }
 
+    fun isRecentlyDisliked(songId: String): Boolean {
+        if (songId.isBlank()) return false
+        val now = System.currentTimeMillis()
+        val ts = recentDislikedSongIds[songId] ?: return false
+        if (now - ts > DISLIKE_SKIP_DEDUP_WINDOW_MS) {
+            recentDislikedSongIds.remove(songId)
+            return false
+        }
+        return true
+    }
+
     fun recordSessionSkip(
         song: SongItem,
         isQuickSkip: Boolean = true,
+        playedMs: Long = -1L,
     ) {
         val artist = song.artists.joinToString(", ") { it.name }.trim()
         val key = CustomConfigStore.buildTrackKey(artist, song.title)
+        val now = System.currentTimeMillis()
         if (key.isNotBlank()) {
-            val now = System.currentTimeMillis()
             if (sessionSkippedUntilMs.size > 60) {
                 val expired = sessionSkippedUntilMs.filterValues { it <= now }.keys
                 expired.forEach {
@@ -200,18 +212,30 @@ class AiWaveEngine(
                 if (firstKey != null) sessionSkippedLabels.remove(firstKey)
             }
         }
-        if (isQuickSkip) {
+        // Не дублируем быстрый скип, если трек только что дизлайкнули (окно 15с)
+        if (isQuickSkip && !isRecentlyDisliked(song.id)) {
             consecutiveQuickSkips += 1
+            val reaction =
+                if (playedMs in 0L..9_999L) {
+                    TrackReactionType.QUICK_SKIP_INSTANT
+                } else {
+                    TrackReactionType.QUICK_SKIP_EARLY
+                }
+            configStore.recordArtistReaction(artist = artist, reaction = reaction)
         }
     }
 
-    /** Вызывается при дослушивании >75% трека или повторе — работает как скрытый «мини-лайк» текущей сессии. */
+    /** Вызывается при дослушивании >75% трека или частичном (>28с) — градиентная оценка + сигнал сессии. */
     fun recordTrackCompletion(
         song: SongItem,
         completed: Boolean = true,
     ) {
         val artist = song.artists.joinToString(", ") { it.name }.trim()
         configStore.recordTrackPlayed(artist = artist, title = song.title, completed = completed)
+        configStore.recordArtistReaction(
+            artist = artist,
+            reaction = if (completed) TrackReactionType.COMPLETED else TrackReactionType.PARTIAL_LISTEN,
+        )
         if (completed) {
             consecutiveQuickSkips = 0
             val label = if (artist.isNotBlank()) "$artist — ${song.title}" else song.title
@@ -227,6 +251,25 @@ class AiWaveEngine(
         }
     }
 
+    /** Повтор трека или возврат «Назад» — сильный позитивный сигнал (+2.5). */
+    fun recordReplayOrBack(song: SongItem) {
+        val artist = song.artists.joinToString(", ") { it.name }.trim()
+        if (artist.isNotBlank()) {
+            configStore.recordArtistReaction(artist = artist, reaction = TrackReactionType.REPLAY_OR_BACK)
+        }
+        consecutiveQuickSkips = 0
+        val label = if (artist.isNotBlank()) "$artist — ${song.title}" else song.title
+        if (label.isNotBlank()) {
+            synchronized(sessionLock) {
+                sessionPositiveLabels.remove(label)
+                sessionPositiveLabels.addFirst(label)
+                while (sessionPositiveLabels.size > 8) {
+                    sessionPositiveLabels.removeLast()
+                }
+            }
+        }
+    }
+
     fun shouldTriggerAutoPivot(): Boolean {
         if (consecutiveQuickSkips < AUTO_PIVOT_SKIP_THRESHOLD) return false
         val now = System.currentTimeMillis()
@@ -236,18 +279,28 @@ class AiWaveEngine(
     fun markAutoPivotTriggered() {
         consecutiveQuickSkips = 0
         lastAutoPivotMs = System.currentTimeMillis()
+        MascotEventPhrases.emit(MascotEventType.AUTO_PIVOT_SKIPS)
     }
 
     fun recordDislike(song: SongItem) {
+        val now = System.currentTimeMillis()
+        if (song.id.isNotBlank()) {
+            recentDislikedSongIds[song.id] = now
+            if (recentDislikedSongIds.size > 32) {
+                recentDislikedSongIds.entries.removeIf { now - it.value > DISLIKE_SKIP_DEDUP_WINDOW_MS }
+            }
+        }
         val artist = song.artists.joinToString(", ") { it.name }.trim()
         configStore.dislikeTrack(artist = artist, title = song.title)
-        recordSessionSkip(song, isQuickSkip = true)
+        configStore.recordArtistReaction(artist = artist, reaction = TrackReactionType.DISLIKE)
+        recordSessionSkip(song, isQuickSkip = false)
     }
 
     fun recordLike(song: SongItem) {
         val artist = song.artists.joinToString(", ") { it.name }.trim()
         val realThumb = song.thumbnail?.takeUnless { it == CustomMascotAssets.fallbackCoverUri }
         configStore.likeTrack(artist = artist, title = song.title, songId = song.id, thumbnail = realThumb)
+        configStore.recordArtistReaction(artist = artist, reaction = TrackReactionType.LIKE)
         consecutiveQuickSkips = 0
         val key = CustomConfigStore.buildTrackKey(artist, song.title)
         sessionSkippedUntilMs.remove(key)
