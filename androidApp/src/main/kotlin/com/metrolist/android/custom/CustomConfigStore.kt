@@ -1080,6 +1080,8 @@ class CustomConfigStore(
             useWaveAsHome = obj.optBoolean("useWaveAsHome", defaults.useWaveAsHome),
             mascotEnabled = obj.optBoolean("mascotEnabled", defaults.mascotEnabled),
             mascotFolderUri = obj.optString("mascotFolderUri", defaults.mascotFolderUri),
+            waveCrossfadeEnabled = obj.optBoolean("waveCrossfadeEnabled", defaults.waveCrossfadeEnabled),
+            waveCrossfadeDurationSec = obj.optInt("waveCrossfadeDurationSec", defaults.waveCrossfadeDurationSec).coerceIn(2, 4),
             neonColorMode = enumByName(obj.optString("neonColorMode"), defaults.neonColorMode),
             waveCharacter = enumByName(obj.optString("waveCharacter"), defaults.waveCharacter),
             waveEra = enumByName(obj.optString("waveEra"), defaults.waveEra),
@@ -1105,6 +1107,10 @@ class CustomConfigStore(
     ): T = enumValues<T>().firstOrNull { it.name == name } ?: fallback
 
     companion object {
+        @Volatile
+        var sharedInstance: CustomConfigStore? = null
+            private set
+
         private const val PREFS_NAME = "stocky_custom_engine_prefs"
         private const val CENSORSHIP_PREFS_NAME = "stocky_censorship_cache_prefs"
         private const val KEY_CONFIG_JSON = "custom_config_v2"
