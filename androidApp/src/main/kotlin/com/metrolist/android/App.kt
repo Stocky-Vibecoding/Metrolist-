@@ -261,24 +261,31 @@ class App :
         CustomMediaCacheManager.init(applicationContext)
         CustomCatalogProvider.initDiskCache(applicationContext)
         CustomAuthWebViewHelper.registerContext(applicationContext)
+        GeminiUsageTracker.init(applicationContext)
         CustomCatalogProvider.externalYouTubeLikesFetcher = {
-            val songs =
-                GlobalYouTubeRepository.instance
-                    .getPlaylist(
-                        playlistId = "LM",
-                        applyContentFilters = false,
-                        allowOfflineFallback = true,
-                    ).playlistSongs()
-            songs.map { song ->
-                ExternalCatalogTrack(
-                    source = "youtube",
-                    externalId = song.id,
-                    artist = song.artists.joinToString(", ") { it.name }.trim(),
-                    title = song.title,
-                    durationSec = song.duration,
-                    coverUrl = song.thumbnail,
-                    isExplicit = song.isExplicit,
-                )
+            if (com.metrolist.shared.ui.components.LocalProfileBridge.localModeEnabled ||
+                Settings.shared.innerTubeCookie.isBlank()
+            ) {
+                emptyList()
+            } else {
+                val songs =
+                    GlobalYouTubeRepository.instance
+                        .getPlaylist(
+                            playlistId = "LM",
+                            applyContentFilters = false,
+                            allowOfflineFallback = true,
+                        ).playlistSongs()
+                songs.map { song ->
+                    ExternalCatalogTrack(
+                        source = "youtube",
+                        externalId = song.id,
+                        artist = song.artists.joinToString(", ") { it.name }.trim(),
+                        title = song.title,
+                        durationSec = song.duration,
+                        coverUrl = song.thumbnail,
+                        isExplicit = song.isExplicit,
+                    )
+                }
             }
         }
         MusicService.offlineScrobbleSender = { pending ->
