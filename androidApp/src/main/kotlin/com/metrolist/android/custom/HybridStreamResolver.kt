@@ -2404,9 +2404,8 @@ class HybridStreamResolver(
             activeInstance?.vkVariantIndexByVideo?.remove(videoId)
         }
 
-        suspend fun preResolve(song: SongItem) {
+        suspend fun preResolve(song: SongItem): PlaybackResource? =
             activeInstance?.preResolveInternal(song)
-        }
 
         suspend fun resolveDirectForCache(song: SongItem): PlaybackResource? {
             val inst = activeInstance ?: return null
