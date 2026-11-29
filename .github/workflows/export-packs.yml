@@ -1,0 +1,69 @@
+name: Export Audit Packs
+
+on:
+  push:
+    branches:
+      - pack-export
+  workflow_dispatch:
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build pack1.txt, pack2.txt and pack3.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+
+          pack_files() {
+            local out_file="out/$1"
+            shift
+            : > "$out_file"
+            for path in "$@"; do
+              if [ ! -f "$path" ]; then
+                echo "Missing file: $path" >&2
+                exit 1
+              fi
+              printf "\n==================== FILE: %s ====================\n" "$path" >> "$out_file"
+              cat "$path" >> "$out_file"
+              printf "\n" >> "$out_file"
+            done
+            ls -lh "$out_file"
+          }
+
+          pack_files "pack1.txt" \
+            "androidApp/src/main/kotlin/com/metrolist/android/custom/GeminiClient.kt" \
+            "androidApp/src/main/kotlin/com/metrolist/android/custom/AiWaveEngine.kt" \
+            "androidApp/src/main/kotlin/com/metrolist/android/custom/CustomCatalogProvider.kt" \
+            "androidApp/src/main/kotlin/com/metrolist/android/custom/CustomConfigStore.kt" \
+            "androidApp/src/main/kotlin/com/metrolist/android/custom/DeezerReferenceClient.kt" \
+            "androidApp/src/main/kotlin/com/metrolist/android/custom/YandexMusicProvider.kt"
+
+          pack_files "pack2.txt" \
+            "androidApp/src/main/kotlin/com/metrolist/android/custom/HybridStreamResolver.kt" \
+            "androidApp/src/main/kotlin/com/metrolist/android/custom/WaveMascotOverlay.kt" \
+            "androidApp/src/main/kotlin/com/metrolist/android/playback/AndroidQueueCoordinator.kt" \
+            "androidApp/src/main/kotlin/com/metrolist/android/playback/AndroidQueueTransitions.kt" \
+            "androidApp/src/main/kotlin/com/metrolist/android/playback/PlayerConnection.kt" \
+            "androidApp/src/main/kotlin/com/metrolist/android/playback/MusicService.kt"
+
+          pack_files "pack3.txt" \
+            "androidApp/src/main/kotlin/com/metrolist/android/playback/ExoPlaybackPlayer.kt" \
+            "androidApp/src/main/kotlin/com/metrolist/android/App.kt" \
+            "androidApp/src/main/kotlin/com/metrolist/android/ui/MetrolistApp.kt" \
+            "androidApp/src/main/kotlin/com/metrolist/android/ui/screens/HomeScreen.kt" \
+            "shared/src/commonMain/kotlin/com/metrolist/shared/viewmodels/LibraryViewModel.kt" \
+            "shared/src/commonMain/kotlin/com/metrolist/shared/auth/YouTubeSyncState.kt" \
+            "shared/src/commonMain/kotlin/com/metrolist/shared/ui/player/QueueScreen.kt"
+
+      - name: Upload packs artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: metrolist-audit-packs
+          path: out/*.txt
+          if-no-files-found: error
+          retention-days: 3
