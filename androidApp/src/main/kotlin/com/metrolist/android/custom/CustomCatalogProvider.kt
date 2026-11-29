@@ -1464,7 +1464,7 @@ class CustomCatalogProvider(
                 ) {
                     for (t in source) {
                         if (out.size >= limit) break
-                        if (t.artist.isBlank() || t.title.isBlank()) continue
+                        if (!WaveQualityValidator.isRealCatalogTrack(t)) continue
                         if (!isTrackFreshForCatalog(t, maxAgeDays = maxAgeDays, trustWithoutDate = trustWithoutDate)) continue
                         val key = CustomConfigStore.buildTrackKey(t.artist, t.title)
                         if (key.isNotBlank() && seen.add(key)) {
