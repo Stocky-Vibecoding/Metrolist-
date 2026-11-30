@@ -80,6 +80,26 @@ data class ExternalCatalogTrack(
     }
 }
 
+data class ExternalCatalogArtist(
+    val source: String,
+    val externalId: String,
+    val name: String,
+    val imageUrl: String? = null,
+) {
+    fun toArtistItem(): ArtistItem {
+        val safeId =
+            externalId.ifBlank {
+                "ext_artist_${source}_${TrackMatcher.normalize(name)}".take(64)
+            }
+        val prefixedId = if (safeId.startsWith("ext_artist_")) safeId else "ext_artist_$safeId"
+        return ArtistItem(
+            id = prefixedId,
+            title = name,
+            thumbnail = imageUrl?.takeIf { it.isNotBlank() } ?: CustomMascotAssets.fallbackCoverUri,
+        )
+    }
+}
+
 data class HomeCatalogSnapshot(
     val yandexChart: List<ExternalCatalogTrack> = emptyList(),
     val yandexNewReleases: List<ExternalCatalogTrack> = emptyList(),
@@ -87,10 +107,17 @@ data class HomeCatalogSnapshot(
     val yandexDailyTracks: List<ExternalCatalogTrack> = emptyList(),
     val yandexPremiereTitle: String = "Премьера",
     val yandexPremiereTracks: List<ExternalCatalogTrack> = emptyList(),
+    val yandexDejaVuTitle: String = "Дежавю",
+    val yandexDejaVuTracks: List<ExternalCatalogTrack> = emptyList(),
+    val yandexArtists: List<ExternalCatalogArtist> = emptyList(),
     val vkChart: List<ExternalCatalogTrack> = emptyList(),
     val vkPopular: List<ExternalCatalogTrack> = emptyList(),
+    val vkNewReleases: List<ExternalCatalogTrack> = emptyList(),
+    val vkArtists: List<ExternalCatalogArtist> = emptyList(),
     val vkMyMusic: List<ExternalCatalogTrack> = emptyList(),
     val deezerChart: List<ExternalCatalogTrack> = emptyList(),
+    val deezerNewReleases: List<ExternalCatalogTrack> = emptyList(),
+    val deezerArtists: List<ExternalCatalogArtist> = emptyList(),
     val releaseRadar: List<ExternalCatalogTrack> = emptyList(),
     val updatedAtMs: Long = 0L,
 ) {
@@ -100,10 +127,15 @@ data class HomeCatalogSnapshot(
                 yandexNewReleases.isNotEmpty() ||
                 yandexDailyTracks.isNotEmpty() ||
                 yandexPremiereTracks.isNotEmpty() ||
+                yandexDejaVuTracks.isNotEmpty() ||
+                yandexArtists.isNotEmpty() ||
                 vkChart.isNotEmpty() ||
                 vkPopular.isNotEmpty() ||
-                vkMyMusic.isNotEmpty() ||
+                vkNewReleases.isNotEmpty() ||
+                vkArtists.isNotEmpty() ||
                 deezerChart.isNotEmpty() ||
+                deezerNewReleases.isNotEmpty() ||
+                deezerArtists.isNotEmpty() ||
                 releaseRadar.isNotEmpty()
 }
 
