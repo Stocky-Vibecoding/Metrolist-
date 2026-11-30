@@ -45,21 +45,12 @@ internal const val DEFAULT_SMOOTH_CROSSFADE_MS = 3_000L
 internal const val MANUAL_SKIP_CROSSFADE_MS = 450L
 
 internal fun effectiveCrossfadeEnabled(isWaveQueue: Boolean = false): Boolean =
-    if (isWaveQueue) {
-        (CustomConfigStore.sharedInstance?.current?.waveCrossfadeEnabled == true) || Settings.shared.crossfadeEnabled
-    } else {
-        Settings.shared.crossfadeEnabled
-    }
+    CustomConfigStore.sharedInstance?.current?.waveCrossfadeEnabled == true
 
-internal fun effectiveCrossfadeDurationMs(isWaveQueue: Boolean = false): Long =
-    if (isWaveQueue && CustomConfigStore.sharedInstance?.current?.waveCrossfadeEnabled == true) {
-        val sec = CustomConfigStore.sharedInstance?.current?.waveCrossfadeDurationSec?.coerceIn(2, 4) ?: 3
-        sec * 1_000L
-    } else if (Settings.shared.crossfadeEnabled) {
-        (Settings.shared.crossfadeDuration * 1_000f).toLong().coerceIn(1_000L, 12_000L)
-    } else {
-        DEFAULT_SMOOTH_CROSSFADE_MS
-    }
+internal fun effectiveCrossfadeDurationMs(isWaveQueue: Boolean = false): Long {
+    val sec = CustomConfigStore.sharedInstance?.current?.waveCrossfadeDurationSec?.coerceIn(2, 4) ?: 3
+    return sec * 1_000L
+}
 
 internal class AndroidQueueTransitions(
     private val player: AndroidPlaybackPlayer,
