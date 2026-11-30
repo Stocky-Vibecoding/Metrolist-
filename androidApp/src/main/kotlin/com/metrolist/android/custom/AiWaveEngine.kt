@@ -571,7 +571,7 @@ class AiWaveEngine(
                                         limit = EARLY_STARTER_COUNT,
                                     ).map(::withFallbackCover)
 
-                                if (earlyPicked.size >= 3) {
+                                if (earlyPicked.size >= 2) {
                                     earlyEmittedSongs = earlyPicked
                                     isEarlyBatchPending = true
                                     _statusText.value = null
