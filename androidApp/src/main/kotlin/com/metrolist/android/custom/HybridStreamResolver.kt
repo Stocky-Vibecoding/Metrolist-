@@ -1152,13 +1152,12 @@ object CustomMediaCacheManager {
     }
 
     /**
-     * Ограничивает защищённый кэш лайков: не более `maxTracks` (100) последних треков
-     * и суммарно не более `maxBytes` (1 ГБ) с перезаписью/удалением самых старых.
+     * Ограничивает защищённый кэш лайков исключительно по объёму (`maxBytes` = 1 ГБ)
+     * с перезаписью/удалением самых старых копий — без жёсткого лимита по числу треков.
      */
     private fun trimLikedDirToLimit(
         dir: File,
         maxBytes: Long,
-        maxTracks: Int,
     ) {
         val rawFiles = dir.listFiles()?.filter { it.isFile && it.name.endsWith(".audio") } ?: return
         if (rawFiles.isEmpty()) return
@@ -1177,10 +1176,8 @@ object CustomMediaCacheManager {
                 }.sortedByDescending { it.third } // сначала самые свежие
 
         var total = 0L
-        entries.forEachIndexed { idx, (file, safe, _) ->
-            val tooManyTracks = idx >= maxTracks
-            val exceedsSize = (total + file.length()) > maxBytes
-            if (tooManyTracks || exceedsSize) {
+        for ((file, safe, _) in entries) {
+            if ((total + file.length()) > maxBytes) {
                 file.delete()
                 File(dir, "$safe.json").delete()
             } else {
