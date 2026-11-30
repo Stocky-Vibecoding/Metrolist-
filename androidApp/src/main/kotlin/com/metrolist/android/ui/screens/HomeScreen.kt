@@ -575,17 +575,63 @@ fun HomeScreen(
     val homeContent: @Composable () -> Unit = {
         val sharedText = homeContentText()
         val onHomeItemClick: (YTItem) -> Unit = { item ->
-            handleItemClick(
-                item,
-                onNavigateToAlbum,
-                onNavigateToArtist,
-                onNavigateToPlaylist,
-                onNavigateToPodcast,
-                playerConnection,
-                scope,
-                onNavigateToBrowse,
-                startVideo = false,
-            )
+            if (item is ArtistItem && item.id.startsWith("ext_artist_")) {
+                scope.launch {
+                    val resolved =
+                        try {
+                            withContext(Dispatchers.IO) {
+                                GlobalYouTubeRepository.instance
+                                    .searchFiltered(
+                                        query = item.title,
+                                        filter = SearchFilter.ARTIST,
+                                        allowOfflineFallback = false,
+                                    ).items
+                                    .filterIsInstance<ArtistItem>()
+                                    .firstOrNull { it.id.isNotBlank() }
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            null
+                        }
+                    if (resolved != null) {
+                        val preview =
+                            if (resolved.thumbnail.isNullOrBlank() && !item.thumbnail.isNullOrBlank()) {
+                                resolved.copy(thumbnail = item.thumbnail)
+                            } else {
+                                resolved
+                            }
+                        CollectionPreviews.record(preview)
+                        onNavigateToArtist(resolved.id)
+                    } else {
+                        val artistSongs =
+                            customSourceShelves
+                                .orEmpty()
+                                .flatMap { it.items }
+                                .filterIsInstance<SongItem>()
+                                .filter { song ->
+                                    song.artists.any { it.name.equals(item.title, ignoreCase = true) }
+                                }.distinctBy { it.id }
+                        if (artistSongs.isNotEmpty()) {
+                            playerConnection?.playQueue(artistSongs, queueTitle = item.title)
+                        } else {
+                            Toast.makeText(context, "Не удалось открыть артиста ${item.title}", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            } else {
+                handleItemClick(
+                    item,
+                    onNavigateToAlbum,
+                    onNavigateToArtist,
+                    onNavigateToPlaylist,
+                    onNavigateToPodcast,
+                    playerConnection,
+                    scope,
+                    onNavigateToBrowse,
+                    startVideo = false,
+                )
+            }
         }
         HomeContent(
             uiState = uiState,
