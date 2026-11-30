@@ -2001,26 +2001,28 @@ class AiWaveEngine(
                 "ytm" -> prefetchedYtm = primaryRaw as? SongItem
             }
 
-            val effectiveRuCensored =
-                isCensored || (isRu && cfg.preferVkForExplicit && deezerTrack?.isExplicit == true)
             val targetDur = deezerTrack?.durationSec ?: prefetchedYandex?.durationSec
             val hdCover = deezerTrack?.coverUrl
 
             // Сохраняем метаданные Яндекса (год/дату) до возможного отклонения по цензуре
             val initialYandexRelease = prefetchedYandex?.let { it.releaseYear to it.releaseDateMs }
 
-            // Перекрёстная проверка антицензуры для уже найденного Яндекса против Deezer
+            // Перекрёстная проверка антицензуры для уже найденного Яндекса против Deezer:
+            // уводим в VK ТОЛЬКО при реальной цензуре (иноагент/ЧС, обрезка >=4с или пропавший Explicit)
+            var detectedCutOrLostExplicit = false
             val ymCheck = prefetchedYandex
             if (ymCheck != null && isRu && cfg.preferVkForExplicit && cfg.vkToken.isNotBlank()) {
                 val cutOnYandex =
-                    targetDur != null &&
+                    deezerTrack?.durationSec != null &&
                         ymCheck.durationSec != null &&
-                        (targetDur - ymCheck.durationSec) >= 4L
+                        (deezerTrack.durationSec - ymCheck.durationSec) >= 4L
                 val lostExplicit = deezerTrack?.isExplicit == true && !ymCheck.isExplicit
-                if (effectiveRuCensored || cutOnYandex || lostExplicit) {
+                if (isCensored || cutOnYandex || lostExplicit) {
+                    detectedCutOrLostExplicit = true
                     prefetchedYandex = null
                 }
             }
+            val effectiveRuCensored = isCensored || detectedCutOrLostExplicit
             // Проверка длительности для предзагруженного YTM против эталона Deezer
             val ytmCheck = prefetchedYtm
             if (ytmCheck != null && targetDur != null && ytmCheck.duration != null &&
