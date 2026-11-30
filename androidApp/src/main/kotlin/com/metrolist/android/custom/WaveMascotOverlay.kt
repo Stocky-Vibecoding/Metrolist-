@@ -1119,6 +1119,20 @@ fun WaveHomeScreen(
         val excludeCurrent = setOfNotNull(startSongId)
         MascotEventPhrases.emitLateNightIfApplicable()
 
+        // Подкидываем 1–2 подходящих трека под новые фильтры мгновенно, чтобы музыка
+        // начинала играть сразу, пока Gemini собирает полную пачку
+        val instantSeed = aiWaveEngine.buildFilterMatchedStarter(excludeIds = excludeCurrent, limit = 2)
+        val hasInstantSeed = instantSeed.isNotEmpty()
+        if (hasInstantSeed) {
+            conn.playQueue(
+                songs = instantSeed,
+                queueTitle = "Моя волна",
+                finite = false,
+                forceStartPlaying = true,
+            )
+        }
+        val effectiveExclude = excludeCurrent + instantSeed.mapTo(HashSet()) { it.id }
+
         fun canApplyWaveToPlayer(): Boolean {
             val activeTitle = conn.queueTitle.value
             val activeSongId = conn.currentSong.value?.id
@@ -1130,13 +1144,17 @@ fun WaveHomeScreen(
         waveGenJob?.cancel()
         waveGenJob =
             scope.launch {
-                var earlyStarted = false
+                var earlyStarted = hasInstantSeed
                 aiWaveEngine
                     .generateWaveSongs(
-                        backgroundLabel = false,
-                        excludeIds = excludeCurrent,
+                        backgroundLabel = hasInstantSeed,
+                        excludeIds = effectiveExclude,
                         onEarlyBatchReady = { early ->
-                            if (canApplyWaveToPlayer()) {
+                            if (hasInstantSeed) {
+                                if (conn.queueTitle.value == "Моя волна") {
+                                    conn.replaceUpcomingWaveQueue(early)
+                                }
+                            } else if (canApplyWaveToPlayer()) {
                                 earlyStarted = true
                                 conn.playQueue(
                                     songs = early,
