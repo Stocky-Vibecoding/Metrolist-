@@ -2622,6 +2622,7 @@ fun CustomEngineSettingsContent(
     val warmupProgress by WaveRoadWarmupRunner.progress.collectAsState()
     val resolverLogs by ResolverDiagnostics.logs.collectAsState()
     val cacheStats by CustomMediaCacheManager.stats.collectAsState()
+    val smartLoudnessEnabled by SmartLoudnessController.enabled.collectAsState()
     val likedIds by SongLikeState.likedSongIdsForDisplay.collectAsState(initial = SongLikeState.likedSongIds)
     val catalogProvider = remember(configStore) { CustomCatalogProvider(configStore) }
 
