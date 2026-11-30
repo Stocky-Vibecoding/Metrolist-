@@ -675,12 +675,13 @@ class VkMusicProvider(
         query: String,
         allowAutoRefresh: Boolean,
     ): Pair<List<VkAudioCandidate>, String> {
-        val profilesToTry = (listOf(activeProfile) + CLIENT_PROFILES).distinct()
+        val profilesToTry = (listOf(activeProfile) + CLIENT_PROFILES).distinct().take(3)
+        var networkFailures = 0
         for (profile in profilesToTry) {
             if (System.currentTimeMillis() < floodCooldownUntilMs) return emptyList<VkAudioCandidate>() to profile.userAgent
             val outcome =
                 try {
-                    val response = executeSearchRequest(token = token, query = query, count = 35, profile = profile, timeoutMs = 6_000)
+                    val response = executeSearchRequest(token = token, query = query, count = 30, profile = profile, timeoutMs = 3_500)
                     if (!response.isSuccess) {
                         SearchOutcome.RetryNext
                     } else {
@@ -714,7 +715,8 @@ class VkMusicProvider(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
-                    SearchOutcome.RetryNext
+                    networkFailures += 1
+                    if (networkFailures >= 2) SearchOutcome.Empty else SearchOutcome.RetryNext
                 }
 
             when (outcome) {
