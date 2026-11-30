@@ -1903,10 +1903,16 @@ class CustomCatalogProvider(
                         .put("yandexDailyTracks", serializeTrackList(snapshot.yandexDailyTracks))
                         .put("yandexPremiereTitle", snapshot.yandexPremiereTitle)
                         .put("yandexPremiereTracks", serializeTrackList(snapshot.yandexPremiereTracks))
+                        .put("yandexDejaVuTitle", snapshot.yandexDejaVuTitle)
+                        .put("yandexDejaVuTracks", serializeTrackList(snapshot.yandexDejaVuTracks))
+                        .put("yandexArtists", serializeArtistList(snapshot.yandexArtists))
                         .put("vkChart", serializeTrackList(snapshot.vkChart))
                         .put("vkPopular", serializeTrackList(snapshot.vkPopular))
-                        .put("vkMyMusic", serializeTrackList(snapshot.vkMyMusic))
+                        .put("vkNewReleases", serializeTrackList(snapshot.vkNewReleases))
+                        .put("vkArtists", serializeArtistList(snapshot.vkArtists))
                         .put("deezerChart", serializeTrackList(snapshot.deezerChart))
+                        .put("deezerNewReleases", serializeTrackList(snapshot.deezerNewReleases))
+                        .put("deezerArtists", serializeArtistList(snapshot.deezerArtists))
                         .put("releaseRadar", serializeTrackList(snapshot.releaseRadar))
                 val tmp = File(file.parentFile, "$HOME_CACHE_FILE_NAME.tmp")
                 tmp.writeText(root.toString(), Charsets.UTF_8)
@@ -1930,14 +1936,55 @@ class CustomCatalogProvider(
                     yandexDailyTracks = parseTrackList(root.optJSONArray("yandexDailyTracks")),
                     yandexPremiereTitle = root.optString("yandexPremiereTitle", "Премьера").ifBlank { "Премьера" },
                     yandexPremiereTracks = parseTrackList(root.optJSONArray("yandexPremiereTracks")),
+                    yandexDejaVuTitle = root.optString("yandexDejaVuTitle", "Дежавю").ifBlank { "Дежавю" },
+                    yandexDejaVuTracks = parseTrackList(root.optJSONArray("yandexDejaVuTracks")),
+                    yandexArtists = parseArtistList(root.optJSONArray("yandexArtists")),
                     vkChart = parseTrackList(root.optJSONArray("vkChart")),
                     vkPopular = parseTrackList(root.optJSONArray("vkPopular")),
-                    vkMyMusic = parseTrackList(root.optJSONArray("vkMyMusic")),
+                    vkNewReleases = parseTrackList(root.optJSONArray("vkNewReleases")),
+                    vkArtists = parseArtistList(root.optJSONArray("vkArtists")),
+                    vkMyMusic = emptyList(),
                     deezerChart = parseTrackList(root.optJSONArray("deezerChart")),
+                    deezerNewReleases = parseTrackList(root.optJSONArray("deezerNewReleases")),
+                    deezerArtists = parseArtistList(root.optJSONArray("deezerArtists")),
                     releaseRadar = parseTrackList(root.optJSONArray("releaseRadar")),
                     updatedAtMs = root.optLong("updatedAtMs", 0L),
                 )
             }.getOrNull()
+        }
+
+        private fun serializeArtistList(list: List<ExternalCatalogArtist>): JSONArray =
+            JSONArray().apply {
+                list.forEach { a ->
+                    put(
+                        JSONObject()
+                            .put("src", a.source)
+                            .put("id", a.externalId)
+                            .put("n", a.name)
+                            .apply {
+                                if (!a.imageUrl.isNullOrBlank()) put("img", a.imageUrl)
+                            },
+                    )
+                }
+            }
+
+        private fun parseArtistList(arr: JSONArray?): List<ExternalCatalogArtist> {
+            if (arr == null) return emptyList()
+            return buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val name = o.optString("n").trim()
+                    if (name.isBlank()) continue
+                    add(
+                        ExternalCatalogArtist(
+                            source = o.optString("src", "yandex"),
+                            externalId = o.optString("id").trim(),
+                            name = name,
+                            imageUrl = o.optString("img").takeIf { it.isNotBlank() },
+                        ),
+                    )
+                }
+            }
         }
 
         private fun serializeTrackList(list: List<ExternalCatalogTrack>): JSONArray =
