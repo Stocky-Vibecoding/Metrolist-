@@ -301,6 +301,108 @@ class DeezerReferenceClient {
             }
         }
 
+    /** Популярные артисты мирового чарта Deezer для карусели артистов на Главной. */
+    suspend fun fetchChartArtists(limit: Int = 18): List<ExternalCatalogArtist> =
+        withContext(Dispatchers.IO) {
+            try {
+                val safeLimit = limit.coerceIn(1, 30)
+                val url = "${apiBaseUrl()}/chart/0/artists?limit=$safeLimit"
+                val response = CustomHttp.get(url, timeoutMs = 6_000)
+                if (!response.isSuccess) return@withContext emptyList()
+                val data = JSONObject(response.body).optJSONArray("data") ?: return@withContext emptyList()
+                buildList {
+                    for (i in 0 until data.length()) {
+                        val item = data.optJSONObject(i) ?: continue
+                        val id = item.optString("id").trim()
+                        val name = item.optString("name").trim()
+                        if (id.isBlank() || name.isBlank()) continue
+                        val pic =
+                            item.optString("picture_xl").takeIf { it.isNotBlank() }
+                                ?: item.optString("picture_big").takeIf { it.isNotBlank() }
+                                ?: item.optString("picture_medium").takeIf { it.isNotBlank() }
+                        add(
+                            ExternalCatalogArtist(
+                                source = "deezer",
+                                externalId = "dz_art_$id",
+                                name = name,
+                                imageUrl = pic,
+                            ),
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+
+    /** Свежие релизы из альбомного чарта Deezer (развёрнутые в реальные треки). */
+    suspend fun fetchNewReleaseTracks(limit: Int = 20): List<ExternalCatalogTrack> =
+        withContext(Dispatchers.IO) {
+            try {
+                val url = "${apiBaseUrl()}/chart/0/albums?limit=12"
+                val response = CustomHttp.get(url, timeoutMs = 6_000)
+                if (!response.isSuccess) return@withContext emptyList()
+                val data = JSONObject(response.body).optJSONArray("data") ?: return@withContext emptyList()
+                val out = mutableListOf<ExternalCatalogTrack>()
+                val seen = HashSet<String>()
+                for (i in 0 until minOf(data.length(), 10)) {
+                    if (out.size >= limit) break
+                    val alb = data.optJSONObject(i) ?: continue
+                    val albId = alb.optString("id").trim()
+                    val albTitle = alb.optString("title").trim()
+                    if (albId.isBlank() || WaveQualityValidator.isReissueOrCompilationAlbum(albTitle, alb.optString("record_type"))) {
+                        continue
+                    }
+                    val albArtist = alb.optJSONObject("artist")?.optString("name")?.trim().orEmpty()
+                    val cover =
+                        alb.optString("cover_xl").takeIf { it.isNotBlank() }
+                            ?: alb.optString("cover_big").takeIf { it.isNotBlank() }
+                    val trResp =
+                        try {
+                            CustomHttp.get("${apiBaseUrl()}/album/$albId/tracks?limit=4", timeoutMs = 3_500)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        }
+                    val tracksArr =
+                        if (trResp?.isSuccess == true) JSONObject(trResp.body).optJSONArray("data") else null
+                    if (tracksArr == null) continue
+                    var taken = 0
+                    for (j in 0 until tracksArr.length()) {
+                        if (out.size >= limit || taken >= 2) break
+                        val tr = tracksArr.optJSONObject(j) ?: continue
+                        val trId = tr.optString("id").trim()
+                        val trTitle = tr.optString("title").trim()
+                        val dur = tr.optLong("duration", 0L)
+                        if (trId.isBlank() || trTitle.isBlank() || dur < 60L) continue
+                        val trArtist = tr.optJSONObject("artist")?.optString("name")?.trim().orEmpty().ifBlank { albArtist }
+                        val track =
+                            ExternalCatalogTrack(
+                                source = "deezer",
+                                externalId = "dz_$trId",
+                                artist = trArtist,
+                                title = trTitle,
+                                durationSec = dur,
+                                coverUrl = cover,
+                                isExplicit = tr.optBoolean("explicit_lyrics", false),
+                            )
+                        if (WaveQualityValidator.isRealCatalogTrack(track) && seen.add(track.externalId)) {
+                            out.add(track)
+                            taken += 1
+                        }
+                    }
+                }
+                out
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+
     /** Свежие релизы конкретного артиста для «Радара новинок» и свежей квоты волны. */
     suspend fun fetchArtistRecentReleases(
         artistName: String,
