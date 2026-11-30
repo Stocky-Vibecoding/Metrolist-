@@ -273,9 +273,25 @@ class CustomCatalogProvider(
             combined
         }
 
-    private suspend fun fetchYandexPersonalMixes(): Pair<Pair<String, List<ExternalCatalogTrack>>, Pair<String, List<ExternalCatalogTrack>>> =
+    private data class VkHomeBundle(
+        val recs: List<ExternalCatalogTrack> = emptyList(),
+        val popular: List<ExternalCatalogTrack> = emptyList(),
+        val newReleases: List<ExternalCatalogTrack> = emptyList(),
+        val artists: List<ExternalCatalogArtist> = emptyList(),
+    )
+
+    private suspend fun fetchYandexPersonalMixes(): Triple<
+        Pair<String, List<ExternalCatalogTrack>>,
+        Pair<String, List<ExternalCatalogTrack>>,
+        Pair<String, List<ExternalCatalogTrack>>,
+    > =
         withContext(Dispatchers.IO) {
-            val emptyResult = ("Плейлист дня" to emptyList<ExternalCatalogTrack>()) to ("Премьера" to emptyList<ExternalCatalogTrack>())
+            val emptyResult =
+                Triple(
+                    "Плейлист дня" to emptyList<ExternalCatalogTrack>(),
+                    "Премьера" to emptyList<ExternalCatalogTrack>(),
+                    "Дежавю" to emptyList<ExternalCatalogTrack>(),
+                )
             val token = sanitizeYandexToken(configStore.current.yandexToken)
             if (token.isBlank()) return@withContext emptyResult
 
@@ -334,6 +350,18 @@ class CustomCatalogProvider(
                                     it.title.contains("новин", ignoreCase = true)
                             )
                     } ?: refs.firstOrNull { it != dailyRef }
+                val dejaVuRef =
+                    refs.firstOrNull {
+                        it != dailyRef &&
+                            it != premiereRef &&
+                            (
+                                it.genType.contains("never") ||
+                                    it.genType.contains("dejavu") ||
+                                    it.genType.contains("missed") ||
+                                    it.title.contains("дежавю", ignoreCase = true) ||
+                                    it.title.contains("тайник", ignoreCase = true)
+                            )
+                    } ?: refs.firstOrNull { it != dailyRef && it != premiereRef }
 
                 suspend fun loadPlaylistTracks(ref: PlaylistRef?): Pair<String, List<ExternalCatalogTrack>> {
                     if (ref == null) return "" to emptyList()
@@ -362,10 +390,15 @@ class CustomCatalogProvider(
                 coroutineScope {
                     val dailyTask = async { loadPlaylistTracks(dailyRef) }
                     val premTask = async { loadPlaylistTracks(premiereRef) }
+                    val dejaTask = async { loadPlaylistTracks(dejaVuRef) }
                     val d = dailyTask.await()
                     val p = premTask.await()
-                    (d.first.ifBlank { "Плейлист дня" } to d.second) to
-                        (p.first.ifBlank { "Премьера" } to p.second)
+                    val dj = dejaTask.await()
+                    Triple(
+                        d.first.ifBlank { "Плейлист дня" } to d.second,
+                        p.first.ifBlank { "Премьера" } to p.second,
+                        dj.first.ifBlank { "Дежавю" } to dj.second,
+                    )
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -375,17 +408,18 @@ class CustomCatalogProvider(
         }
 
     /**
-     * Загружает 3 отдельные полки для вкладки VK через веб-сессию (`web.api.vk.ru`, `6287487`).
+     * Загружает нативные витрины для вкладки VK: Рекомендации, Популярное/Чарт, Новинки и Артисты
+     * (без «Моей музыки VK»).
      */
-    private suspend fun fetchVkHomeBundle(): Triple<List<ExternalCatalogTrack>, List<ExternalCatalogTrack>, List<ExternalCatalogTrack>> =
+    private suspend fun fetchVkHomeBundle(): VkHomeBundle =
         withContext(Dispatchers.IO) {
             val rawStored = configStore.current.vkToken
-            var token = VkWebSession.resolveAccessToken(rawStored) ?: return@withContext Triple(emptyList(), emptyList(), emptyList())
+            var token = VkWebSession.resolveAccessToken(rawStored) ?: return@withContext VkHomeBundle()
 
-            suspend fun callVk(
+            suspend fun callVkRaw(
                 calls: List<Triple<String, String, Map<String, String>>>,
                 allowRefresh: Boolean = true,
-            ): List<ExternalCatalogTrack> {
+            ): JSONObject? {
                 for ((host, method, params) in calls) {
                     val ver = if (method.startsWith("catalog.")) "5.236" else "5.131"
                     val res =
@@ -410,17 +444,12 @@ class CustomCatalogProvider(
                                         val fresh = VkWebSession.resolveAccessToken(rawStored, forceRefresh = true)
                                         if (!fresh.isNullOrBlank()) {
                                             token = fresh
-                                            return callVk(calls, allowRefresh = false)
+                                            return callVkRaw(calls, allowRefresh = false)
                                         }
                                     }
                                     null
                                 } else {
-                                    val respObj = root.optJSONObject("response")
-                                    val arr =
-                                        respObj?.optJSONArray("items")
-                                            ?: respObj?.optJSONArray("audios")
-                                            ?: root.optJSONArray("response")
-                                    parseVkAudioArray(arr, rejectUnavailableUrl = true).take(24)
+                                    root
                                 }
                             }
                         } catch (e: CancellationException) {
@@ -428,36 +457,117 @@ class CustomCatalogProvider(
                         } catch (_: Exception) {
                             null
                         }
-                    if (!res.isNullOrEmpty()) return res
+                    if (res != null) return res
                 }
-                return emptyList()
+                return null
             }
 
-            val recs =
-                callVk(
+            fun extractTracks(root: JSONObject?): List<ExternalCatalogTrack> {
+                if (root == null) return emptyList()
+                val respObj = root.optJSONObject("response")
+                val arr =
+                    respObj?.optJSONArray("items")
+                        ?: respObj?.optJSONArray("audios")
+                        ?: root.optJSONArray("response")
+                return parseVkAudioArray(arr, rejectUnavailableUrl = true).take(24)
+            }
+
+            val recsRoot =
+                callVkRaw(
                     listOf(
                         Triple(WEB_API_RU_HOST, "audio.getRecommendations", mapOf("count" to "24", "shuffle" to "1")),
-                        Triple(WEB_API_RU_HOST, "catalog.getAudio", mapOf("need_blocks" to "1")),
                         Triple(API_VK_COM_HOST, "audio.getRecommendations", mapOf("count" to "24", "shuffle" to "1")),
                     ),
                 )
-            delay(380L)
-            val popular =
-                callVk(
+            val recs = extractTracks(recsRoot)
+            delay(320L)
+
+            val popRoot =
+                callVkRaw(
                     listOf(
                         Triple(WEB_API_RU_HOST, "audio.getPopular", mapOf("count" to "24")),
                         Triple(API_VK_COM_HOST, "audio.getPopular", mapOf("count" to "24")),
                     ),
                 )
-            delay(380L)
-            val myMusic =
-                callVk(
+            val popular = extractTracks(popRoot)
+            delay(320L)
+
+            // Из catalog.getAudio вытаскиваем новинки и карточки артистов с фото
+            val catalogRoot =
+                callVkRaw(
                     listOf(
-                        Triple(WEB_API_RU_HOST, "audio.get", mapOf("count" to "24", "offset" to "0")),
-                        Triple(API_VK_COM_HOST, "audio.get", mapOf("count" to "24", "offset" to "0")),
+                        Triple(WEB_API_RU_HOST, "catalog.getAudio", mapOf("need_blocks" to "1")),
                     ),
                 )
-            Triple(recs, popular, myMusic)
+            val catalogResp = catalogRoot?.optJSONObject("response")
+            val catalogTracks = parseVkAudioArray(catalogResp?.optJSONArray("audios"), rejectUnavailableUrl = true)
+            val seenTrackIds = (recs + popular).mapTo(HashSet()) { it.externalId }
+            val newReleases =
+                catalogTracks
+                    .filter { it.externalId !in seenTrackIds && WaveQualityValidator.isRealCatalogTrack(it) }
+                    .take(20)
+                    .ifEmpty { catalogTracks.take(20) }
+
+            val vkArtists = mutableListOf<ExternalCatalogArtist>()
+            val seenArtistKeys = HashSet<String>()
+            val artistsArr = catalogResp?.optJSONArray("artists")
+            if (artistsArr != null) {
+                for (i in 0 until artistsArr.length()) {
+                    val a = artistsArr.optJSONObject(i) ?: continue
+                    val name = a.optString("name").trim()
+                    val id = a.optString("id").trim()
+                    if (name.length < 2) continue
+                    val norm = CustomConfigStore.buildArtistKey(name)
+                    if (norm.isBlank() || !seenArtistKeys.add(norm)) continue
+                    val photoArr = a.optJSONArray("photo")
+                    var bestPhoto: String? = null
+                    if (photoArr != null && photoArr.length() > 0) {
+                        var maxW = -1
+                        for (p in 0 until photoArr.length()) {
+                            val po = photoArr.optJSONObject(p) ?: continue
+                            val w = po.optInt("width", 0)
+                            val u = po.optString("url").trim()
+                            if (u.isNotBlank() && w >= maxW) {
+                                maxW = w
+                                bestPhoto = u
+                            }
+                        }
+                    }
+                    vkArtists.add(
+                        ExternalCatalogArtist(
+                            source = "vk",
+                            externalId = if (id.isNotBlank()) "vk_art_$id" else "",
+                            name = name,
+                            imageUrl = bestPhoto,
+                        ),
+                    )
+                }
+            }
+            // Если каталог вернул мало артистов — добираем популярных артистов из рекомендаций и чарта VK
+            if (vkArtists.size < 10) {
+                for (t in (recs + popular + newReleases)) {
+                    if (vkArtists.size >= 16) break
+                    val primary = CustomConfigStore.splitArtistNames(t.artist).firstOrNull()?.trim().orEmpty()
+                    if (primary.length < 2) continue
+                    val norm = CustomConfigStore.buildArtistKey(primary)
+                    if (norm.isBlank() || !seenArtistKeys.add(norm)) continue
+                    vkArtists.add(
+                        ExternalCatalogArtist(
+                            source = "vk",
+                            externalId = "",
+                            name = primary,
+                            imageUrl = t.coverUrl,
+                        ),
+                    )
+                }
+            }
+
+            VkHomeBundle(
+                recs = recs.ifEmpty { catalogTracks.take(24) },
+                popular = popular,
+                newReleases = newReleases,
+                artists = vkArtists.take(18),
+            )
         }
 
     suspend fun searchYandexTracks(
