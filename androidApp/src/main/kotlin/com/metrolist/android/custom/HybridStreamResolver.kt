@@ -1941,6 +1941,8 @@ class HybridStreamResolver(
             prefetchedReference != null ||
                 hasWarmBinding ||
                 isManualCustom ||
+                videoId.startsWith("vk_") ||
+                (videoId.startsWith("ym_") && hasKnownDuration) ||
                 (alreadyKnownCensored && hasKnownDuration) ||
                 (!needCensorshipDeezerCheck && hasKnownDuration)
 
@@ -1997,15 +1999,9 @@ class HybridStreamResolver(
                 }
             }
 
-        val localCensored =
-            alreadyKnownCensored ||
-                (
-                    manualPref == TrackSourcePreference.AUTO &&
-                        cfg.preferVkForExplicit &&
-                        cfg.vkToken.isNotBlank() &&
-                        reference.isExplicit &&
-                        isRuTrack
-                )
+        // Не уводим все Explicit РУ-треки в VK вслепую — Я.Музыка сначала проверит факт цензуры
+        // (удалён, урезан >=4с vs Deezer, пропал Explicit, дисклеймер или clean-версия).
+        val localCensored = alreadyKnownCensored
 
         val (baseOrder, baseReason) =
             when {
