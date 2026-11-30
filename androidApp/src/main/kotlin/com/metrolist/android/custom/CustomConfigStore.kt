@@ -1069,6 +1069,7 @@ class CustomConfigStore(
             hybridResolverEnabled = obj.optBoolean("hybridResolverEnabled", defaults.hybridResolverEnabled),
             preferVkForExplicit = obj.optBoolean("preferVkForExplicit", defaults.preferVkForExplicit),
             cacheWaveAndDownloadLikes = obj.optBoolean("cacheWaveAndDownloadLikes", defaults.cacheWaveAndDownloadLikes),
+            hqCacheCompressionEnabled = obj.optBoolean("hqCacheCompressionEnabled", defaults.hqCacheCompressionEnabled),
             aiCensorshipCheckEnabled = obj.optBoolean("aiCensorshipCheckEnabled", defaults.aiCensorshipCheckEnabled),
             yandexToken = obj.optString("yandexToken", defaults.yandexToken),
             vkToken = obj.optString("vkToken", defaults.vkToken),
