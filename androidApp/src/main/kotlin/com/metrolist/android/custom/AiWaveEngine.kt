@@ -171,6 +171,102 @@ class AiWaveEngine(
         limit: Int = 12,
     ): List<SongItem> = buildInstantStarterDetailed(excludeIds = excludeIds, limit = limit).songs
 
+    /**
+     * Подбирает 1–2 мгновенных трека-затравки строго под НОВЫЕ фильтры волны
+     * (кэш 4 ГБ + свежие каталоги/лайки), чтобы при смене направления волны музыка
+     * стартовала сразу, пока Gemini строит основную пачку.
+     */
+    fun buildFilterMatchedStarter(
+        excludeIds: Set<String> = emptySet(),
+        limit: Int = 2,
+    ): List<SongItem> {
+        val cfg = configStore.current
+        if (cfg.waveCharacter == WaveCharacter.DISCOVERY) return emptyList()
+        val hasStrictOldEra = cfg.waveEra in setOf(WaveEra.RETRO, WaveEra.Y2000S, WaveEra.Y90S)
+        if (hasStrictOldEra) return emptyList()
+
+        val targetVibe = currentVibeTag(cfg)
+        val pool = mutableListOf<SongItem>()
+        val seenIds = HashSet<String>(excludeIds)
+
+        fun tryAdd(
+            candidates: List<SongItem>,
+            respectCooldown: Boolean,
+        ) {
+            val clean =
+                filterSongsByFeedback(
+                    candidates,
+                    respectSessionSkips = true,
+                    respectPlayedCooldown = respectCooldown,
+                )
+            for (song in clean) {
+                if (pool.size >= limit) return
+                if (song.id.isBlank() || song.id in seenIds) continue
+                val art = song.artists.joinToString(", ") { it.name }.trim()
+                if (!WaveQualityValidator.matchesLanguageFilter(art, song.title, cfg.waveLanguage)) continue
+                if (WaveQualityValidator.isSkitOrNonTrack(song.title, song.duration)) continue
+                if (seenIds.add(song.id)) {
+                    pool.add(withFallbackCover(song))
+                }
+            }
+        }
+
+        // 1. В режиме «Свежее» берём проверенные новинки из загруженного снимка каталогов
+        if (cfg.waveEra == WaveEra.FRESH) {
+            val snap = CustomCatalogProvider.homeSnapshot.value
+            val freshCatalog =
+                (snap.yandexPremiereTracks + snap.releaseRadar + snap.yandexNewReleases)
+                    .filter { WaveQualityValidator.isRealCatalogTrack(it) }
+                    .shuffled()
+                    .map { it.toSongItem() }
+            tryAdd(freshCatalog, respectCooldown = true)
+            return pool
+        }
+
+        // 2. Если задано конкретное настроение — берём из кэша 4 ГБ треки с совпадающим vibeTag
+        val cached =
+            CustomMediaCacheManager.getOfflineCachedSongs(
+                preferredVibe = targetVibe,
+                preferredArtists = configStore.getLocalTopArtists(15).toSet(),
+                excludeIds = excludeIds,
+                limit = 20,
+            )
+        if (cfg.waveMood == WaveMood.ANY) {
+            tryAdd(cached.shuffled(), respectCooldown = true)
+            if (pool.size < limit) {
+                val snap = CustomCatalogProvider.homeSnapshot.value
+                val catalogSeed =
+                    when (cfg.waveLanguage) {
+                        WaveLanguage.RUSSIAN -> snap.yandexChart + snap.yandexDailyTracks
+                        WaveLanguage.FOREIGN -> snap.deezerChart
+                        else -> snap.yandexDailyTracks + snap.yandexChart + snap.deezerChart
+                    }.filter { WaveQualityValidator.isRealCatalogTrack(it) }
+                        .shuffled()
+                        .map { it.toSongItem() }
+                tryAdd(catalogSeed, respectCooldown = true)
+            }
+            if (pool.size < limit) {
+                val likes =
+                    (SongLikeState.likedSongs.take(40) + cfg.likedTracksBackup.take(40).mapNotNull { it.toStarterSongItem() })
+                        .shuffled()
+                tryAdd(likes, respectCooldown = true)
+            }
+        } else {
+            // При выбранном настроении не подсовываем случайные треки из другой атмосферы — только если уже кэшировали под этот же вайб
+            val exactVibeCached =
+                CustomMediaCacheManager.getOfflineCachedSongs(
+                    preferredVibe = targetVibe,
+                    preferredArtists = emptySet(),
+                    excludeIds = excludeIds,
+                    limit = 8,
+                )
+            if (exactVibeCached.isNotEmpty() && cfg.waveEra == WaveEra.ANY) {
+                tryAdd(exactVibeCached, respectCooldown = true)
+            }
+        }
+        return pool
+    }
+
     fun currentVibeTag(cfg: CustomAppConfig = configStore.current): String =
         listOfNotNull(
             cfg.waveMood.takeIf { it != WaveMood.ANY }?.name,
