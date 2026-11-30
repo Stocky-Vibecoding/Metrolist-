@@ -161,29 +161,39 @@ class CustomCatalogProvider(
 
     suspend fun loadHomeSnapshot(): HomeCatalogSnapshot =
         coroutineScope {
-            val yandexChartTask = async { fetchYandexChart(24) }
+            val yandexChartTask = async { fetchYandexChartWithArtists(24) }
             val yandexNewTask = async { fetchYandexNewReleases(24) }
             val yandexPersonalTask = async { fetchYandexPersonalMixes() }
             val vkBundleTask = async { fetchVkHomeBundle() }
             val deezerChartTask = async { deezerClient().fetchChart(24) }
+            val deezerArtistsTask = async { deezerClient().fetchChartArtists(18) }
+            val deezerNewTask = async { deezerClient().fetchNewReleaseTracks(20) }
 
             val yandexNew = yandexNewTask.await().distinctBy { it.externalId }
             val radarTask = async { fetchReleaseRadar(limit = 20, preloadedYandexNew = yandexNew) }
 
-            val (dailyPair, premierePair) = yandexPersonalTask.await()
-            val (vkRecs, vkPop, vkMine) = vkBundleTask.await()
+            val (ymChart, ymArtists) = yandexChartTask.await()
+            val (dailyPair, premierePair, dejaVuPair) = yandexPersonalTask.await()
+            val vkBundle = vkBundleTask.await()
 
             HomeCatalogSnapshot(
-                yandexChart = yandexChartTask.await().distinctBy { it.externalId },
+                yandexChart = ymChart.distinctBy { it.externalId },
                 yandexNewReleases = yandexNew,
                 yandexDailyTitle = dailyPair.first,
                 yandexDailyTracks = dailyPair.second.distinctBy { it.externalId },
                 yandexPremiereTitle = premierePair.first,
                 yandexPremiereTracks = premierePair.second.distinctBy { it.externalId },
-                vkChart = vkRecs.distinctBy { it.externalId },
-                vkPopular = vkPop.distinctBy { it.externalId },
-                vkMyMusic = vkMine.distinctBy { it.externalId },
+                yandexDejaVuTitle = dejaVuPair.first,
+                yandexDejaVuTracks = dejaVuPair.second.distinctBy { it.externalId },
+                yandexArtists = ymArtists.distinctBy { it.name.lowercase() },
+                vkChart = vkBundle.recs.distinctBy { it.externalId },
+                vkPopular = vkBundle.popular.distinctBy { it.externalId },
+                vkNewReleases = vkBundle.newReleases.distinctBy { it.externalId },
+                vkArtists = vkBundle.artists.distinctBy { it.name.lowercase() },
+                vkMyMusic = emptyList(),
                 deezerChart = deezerChartTask.await().distinctBy { it.externalId },
+                deezerNewReleases = deezerNewTask.await().distinctBy { it.externalId },
+                deezerArtists = deezerArtistsTask.await().distinctBy { it.name.lowercase() },
                 releaseRadar =
                     radarTask
                         .await()
