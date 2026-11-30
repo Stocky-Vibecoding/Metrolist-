@@ -244,27 +244,7 @@ fun HomeScreen(
     val radarSongs = remember(snapshot.releaseRadar) { snapshot.releaseRadar.map { it.toSongItem() }.distinctBy { it.id } }
 
     val customSourceShelves: List<HomeShelf>? =
-        remember(
-            selectedSource,
-            yandexChartSongs,
-            yandexNewSongs,
-            yandexDailySongs,
-            yandexPremiereSongs,
-            yandexDejaVuSongs,
-            yandexArtistItems,
-            snapshot.yandexDailyTitle,
-            snapshot.yandexPremiereTitle,
-            snapshot.yandexDejaVuTitle,
-            vkRecSongs,
-            vkPopSongs,
-            vkNewSongs,
-            vkArtistItems,
-            deezerSongs,
-            deezerNewSongs,
-            deezerArtistItems,
-            radarSongs,
-            offlineCachedSongs,
-        ) {
+        remember(selectedSource, snapshot, offlineCachedSongs) {
             when (selectedSource) {
                 HomeSourceTab.YOUTUBE -> null
 
