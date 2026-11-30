@@ -1118,7 +1118,7 @@ class CustomConfigStore(
             private set
 
         private const val PREFS_NAME = "stocky_custom_engine_prefs"
-        private const val CENSORSHIP_PREFS_NAME = "stocky_censorship_cache_prefs"
+        private const val CENSORSHIP_PREFS_NAME = "stocky_censorship_cache_prefs_v2"
         private const val KEY_CONFIG_JSON = "custom_config_v2"
         private const val MAX_LIKED_BACKUP = 5_000
         private const val MAX_EXTERNAL_TASTE = 1_500

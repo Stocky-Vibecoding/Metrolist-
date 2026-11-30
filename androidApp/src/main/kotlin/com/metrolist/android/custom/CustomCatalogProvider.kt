@@ -1607,8 +1607,9 @@ class CustomCatalogProvider(
         }
 
         /**
-         * Быстрый пул реально вышедших свежих треков (<= maxAgeDays) из «Премьеры», «Новых релизов»,
-         * свежей части чартов Яндекса/Deezer и радара любимых артистов.
+         * Быстрый сбалансированный (50/50 РУ и зарубежка) пул реально вышедших свежих треков (<= maxAgeDays)
+         * из всех 4 источников: Яндекс (Новые релизы / Премьера / Чарт), Deezer (Новые релизы / Радар артистов / Чарт),
+         * VK (Новинки) и YouTube Music (свежие релизы текущего года).
          */
         suspend fun getLiveFreshCatalogPool(
             configStore: CustomConfigStore,
@@ -1617,23 +1618,37 @@ class CustomCatalogProvider(
         ): List<ExternalCatalogTrack> =
             coroutineScope {
                 val existingSnapshot = _homeSnapshot.value
+                val deezer = HybridStreamResolver.getDeezerClient() ?: fallbackDeezerClient
                 val snapshotTask =
                     async(Dispatchers.IO) {
                         if (existingSnapshot.isNotEmpty) {
                             existingSnapshot
                         } else {
-                            withTimeoutOrNull(2_400L) {
+                            withTimeoutOrNull(2_600L) {
                                 val provider = CustomCatalogProvider(configStore)
                                 val ymChart = async { provider.fetchYandexChart(24) }
                                 val ymNew = async { provider.fetchYandexNewReleases(20) }
-                                val dzChart = async { (HybridStreamResolver.getDeezerClient() ?: fallbackDeezerClient).fetchChart(24) }
+                                val dzChart = async { deezer.fetchChart(24) }
+                                val dzNew = async { deezer.fetchNewReleaseTracks(20) }
                                 HomeCatalogSnapshot(
                                     yandexChart = ymChart.await(),
                                     yandexNewReleases = ymNew.await(),
                                     deezerChart = dzChart.await(),
+                                    deezerNewReleases = dzNew.await(),
                                     updatedAtMs = System.currentTimeMillis(),
                                 )
                             } ?: existingSnapshot
+                        }
+                    }
+
+                val deezerFreshBackupTask =
+                    async(Dispatchers.IO) {
+                        val hasDatedDeezerNew =
+                            existingSnapshot.deezerNewReleases.any { it.releaseDateMs != null || it.releaseYear != null }
+                        if (hasDatedDeezerNew) {
+                            emptyList()
+                        } else {
+                            withTimeoutOrNull(2_200L) { deezer.fetchNewReleaseTracks(20) }.orEmpty()
                         }
                     }
 
@@ -1642,7 +1657,7 @@ class CustomCatalogProvider(
                         if (cachedFreshArtistReleases.isNotEmpty()) {
                             cachedFreshArtistReleases
                         } else {
-                            withTimeoutOrNull(1_600L) {
+                            withTimeoutOrNull(1_800L) {
                                 getCachedFreshArtistReleases(
                                     configStore = configStore,
                                     maxAgeDays = maxAgeDays,
@@ -1652,35 +1667,100 @@ class CustomCatalogProvider(
                         }
                     }
 
+                val currentYear = Calendar.getInstance().get(Calendar.YEAR)
+                val ytmFreshForeignTask =
+                    async(Dispatchers.IO) {
+                        withTimeoutOrNull(2_000L) {
+                            val queries = listOf("new music $currentYear", "new hip hop rap $currentYear")
+                            val query = queries.random()
+                            val page =
+                                GlobalYouTubeRepository.instance.searchFiltered(
+                                    query = query,
+                                    filter = SearchFilter.SONG,
+                                    allowOfflineFallback = false,
+                                )
+                            page.items
+                                .filterIsInstance<SongItem>()
+                                .filter { !it.isUnavailable && it.id.isNotBlank() }
+                                .take(14)
+                                .mapNotNull { song ->
+                                    val art = song.artists.joinToString(", ") { it.name }.trim()
+                                    if (art.isBlank() || song.title.isBlank()) return@mapNotNull null
+                                    if (LocalCensorshipAdvisor.isRussianTrack(art, song.title)) return@mapNotNull null
+                                    ExternalCatalogTrack(
+                                        source = "youtube",
+                                        externalId = song.id,
+                                        artist = art,
+                                        title = song.title,
+                                        durationSec = song.duration,
+                                        coverUrl = song.thumbnail,
+                                        isExplicit = song.isExplicit,
+                                        releaseYear = currentYear,
+                                        releaseDateMs = null,
+                                    )
+                                }
+                        }.orEmpty()
+                    }
+
                 val snap = snapshotTask.await()
+                val deezerFreshBackup = deezerFreshBackupTask.await()
                 val artistFresh = artistFreshTask.await()
+                val ytmFreshForeign = ytmFreshForeignTask.await()
 
                 val seen = HashSet<String>()
-                val out = ArrayList<ExternalCatalogTrack>(limit)
+                val halfCap = (limit / 2).coerceAtLeast(8)
+                val ruOut = ArrayList<ExternalCatalogTrack>(halfCap)
+                val foreignOut = ArrayList<ExternalCatalogTrack>(halfCap)
 
                 fun addFiltered(
                     source: List<ExternalCatalogTrack>,
                     trustWithoutDate: Boolean,
                 ) {
                     for (t in source) {
-                        if (out.size >= limit) break
+                        if (ruOut.size >= halfCap && foreignOut.size >= halfCap) break
                         if (!WaveQualityValidator.isRealCatalogTrack(t)) continue
                         if (!isTrackFreshForCatalog(t, maxAgeDays = maxAgeDays, trustWithoutDate = trustWithoutDate)) continue
+                        val isRu = LocalCensorshipAdvisor.isRussianTrack(t.artist, t.title)
+                        if (isRu && ruOut.size >= halfCap) continue
+                        if (!isRu && foreignOut.size >= halfCap) continue
                         val key = CustomConfigStore.buildTrackKey(t.artist, t.title)
                         if (key.isNotBlank() && seen.add(key)) {
-                            out.add(t)
+                            if (isRu) ruOut.add(t) else foreignOut.add(t)
                         }
                     }
                 }
 
-                // Сначала персональные свежие источники, потом свежая часть чартов
-                addFiltered(artistFresh, trustWithoutDate = true)
-                addFiltered(snap.yandexPremiereTracks, trustWithoutDate = true)
-                addFiltered(snap.releaseRadar, trustWithoutDate = true)
+                // 1. Строго датированные свежие источники (Яндекс Новые релизы, Deezer Новые релизы, Радар артистов, свежие чарты)
+                addFiltered(artistFresh, trustWithoutDate = false)
+                addFiltered(deezerFreshBackup, trustWithoutDate = false)
+                addFiltered(snap.deezerNewReleases, trustWithoutDate = false)
+                addFiltered(snap.yandexNewReleases, trustWithoutDate = false)
+                addFiltered(snap.releaseRadar, trustWithoutDate = false)
+                addFiltered(snap.yandexPremiereTracks, trustWithoutDate = false)
                 addFiltered(snap.yandexChart, trustWithoutDate = false)
                 addFiltered(snap.deezerChart, trustWithoutDate = false)
-                addFiltered(snap.yandexNewReleases, trustWithoutDate = true)
-                out
+
+                // 2. Свежий пул YouTube Music для зарубежки, если Deezer/радар недобрали половину
+                if (foreignOut.size < halfCap) {
+                    addFiltered(ytmFreshForeign, trustWithoutDate = false)
+                }
+
+                // 3. Мягкий добор без даты только из реальных полок новинок (Deezer/Яндекс/VK), если квота ещё не заполнена
+                if (ruOut.size < halfCap || foreignOut.size < halfCap) {
+                    addFiltered(snap.deezerNewReleases, trustWithoutDate = true)
+                    addFiltered(snap.yandexNewReleases, trustWithoutDate = true)
+                    addFiltered(snap.vkNewReleases, trustWithoutDate = true)
+                }
+
+                buildList(limit) {
+                    val maxLen = maxOf(ruOut.size, foreignOut.size)
+                    for (i in 0 until maxLen) {
+                        if (size >= limit) break
+                        if (i < ruOut.size) add(ruOut[i])
+                        if (size >= limit) break
+                        if (i < foreignOut.size) add(foreignOut[i])
+                    }
+                }
             }
 
         private fun isTrackFreshForCatalog(

@@ -3,6 +3,9 @@ package com.metrolist.android.custom
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -337,61 +340,97 @@ class DeezerReferenceClient {
             }
         }
 
-    /** Свежие релизы из альбомного чарта Deezer (развёрнутые в реальные треки). */
+    /** Свежие релизы из альбомного чарта Deezer (развёрнутые в реальные треки с датой релиза). */
     suspend fun fetchNewReleaseTracks(limit: Int = 20): List<ExternalCatalogTrack> =
         withContext(Dispatchers.IO) {
             try {
-                val url = "${apiBaseUrl()}/chart/0/albums?limit=12"
+                val url = "${apiBaseUrl()}/chart/0/albums?limit=18"
                 val response = CustomHttp.get(url, timeoutMs = 6_000)
                 if (!response.isSuccess) return@withContext emptyList()
                 val data = JSONObject(response.body).optJSONArray("data") ?: return@withContext emptyList()
+
+                val albumRefs =
+                    buildList {
+                        for (i in 0 until minOf(data.length(), 16)) {
+                            val alb = data.optJSONObject(i) ?: continue
+                            val albId = alb.optString("id").trim()
+                            val albTitle = alb.optString("title").trim()
+                            if (albId.isBlank() || WaveQualityValidator.isReissueOrCompilationAlbum(albTitle, alb.optString("record_type"))) {
+                                continue
+                            }
+                            val albArtist = alb.optJSONObject("artist")?.optString("name")?.trim().orEmpty()
+                            val cover =
+                                alb.optString("cover_xl").takeIf { it.isNotBlank() }
+                                    ?: alb.optString("cover_big").takeIf { it.isNotBlank() }
+                            add(Triple(albId, albArtist, cover))
+                        }
+                    }
+
+                val cutoffMs = System.currentTimeMillis() - 366L * 24L * 3600L * 1_000L
                 val out = mutableListOf<ExternalCatalogTrack>()
                 val seen = HashSet<String>()
-                for (i in 0 until minOf(data.length(), 10)) {
+
+                for (chunk in albumRefs.chunked(4)) {
                     if (out.size >= limit) break
-                    val alb = data.optJSONObject(i) ?: continue
-                    val albId = alb.optString("id").trim()
-                    val albTitle = alb.optString("title").trim()
-                    if (albId.isBlank() || WaveQualityValidator.isReissueOrCompilationAlbum(albTitle, alb.optString("record_type"))) {
-                        continue
-                    }
-                    val albArtist = alb.optJSONObject("artist")?.optString("name")?.trim().orEmpty()
-                    val cover =
-                        alb.optString("cover_xl").takeIf { it.isNotBlank() }
-                            ?: alb.optString("cover_big").takeIf { it.isNotBlank() }
-                    val trResp =
-                        try {
-                            CustomHttp.get("${apiBaseUrl()}/album/$albId/tracks?limit=4", timeoutMs = 3_500)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            null
+                    val batchTracks =
+                        coroutineScope {
+                            chunk.map { (albId, albArtist, fallbackCover) ->
+                                async(Dispatchers.IO) {
+                                    try {
+                                        val albResp = CustomHttp.get("${apiBaseUrl()}/album/$albId", timeoutMs = 3_500)
+                                        if (!albResp.isSuccess) return@async emptyList<ExternalCatalogTrack>()
+                                        val albRoot = JSONObject(albResp.body)
+                                        val fullTitle = albRoot.optString("title").trim()
+                                        if (WaveQualityValidator.isReissueOrCompilationAlbum(fullTitle, albRoot.optString("record_type"))) {
+                                            return@async emptyList()
+                                        }
+                                        val (relYear, relMs) = parseIsoReleaseDate(albRoot.optString("release_date"))
+                                        if (relMs != null && relMs < cutoffMs) {
+                                            return@async emptyList()
+                                        }
+                                        val cover =
+                                            albRoot.optString("cover_xl").takeIf { it.isNotBlank() }
+                                                ?: albRoot.optString("cover_big").takeIf { it.isNotBlank() }
+                                                ?: fallbackCover
+                                        val tracksArr = albRoot.optJSONObject("tracks")?.optJSONArray("data") ?: return@async emptyList()
+                                        val picked = mutableListOf<ExternalCatalogTrack>()
+                                        for (j in 0 until tracksArr.length()) {
+                                            if (picked.size >= 2) break
+                                            val tr = tracksArr.optJSONObject(j) ?: continue
+                                            val trId = tr.optString("id").trim()
+                                            val trTitle = tr.optString("title").trim()
+                                            val dur = tr.optLong("duration", 0L)
+                                            if (trId.isBlank() || trTitle.isBlank() || dur < 60L) continue
+                                            val trArtist = tr.optJSONObject("artist")?.optString("name")?.trim().orEmpty().ifBlank { albArtist }
+                                            val track =
+                                                ExternalCatalogTrack(
+                                                    source = "deezer",
+                                                    externalId = "dz_$trId",
+                                                    artist = trArtist,
+                                                    title = trTitle,
+                                                    durationSec = dur,
+                                                    coverUrl = cover,
+                                                    isExplicit = tr.optBoolean("explicit_lyrics", albRoot.optBoolean("explicit_lyrics", false)),
+                                                    releaseYear = relYear,
+                                                    releaseDateMs = relMs,
+                                                )
+                                            if (WaveQualityValidator.isRealCatalogTrack(track)) {
+                                                picked.add(track)
+                                            }
+                                        }
+                                        picked
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Exception) {
+                                        emptyList()
+                                    }
+                                }
+                            }.awaitAll().flatten()
                         }
-                    val tracksArr =
-                        if (trResp?.isSuccess == true) JSONObject(trResp.body).optJSONArray("data") else null
-                    if (tracksArr == null) continue
-                    var taken = 0
-                    for (j in 0 until tracksArr.length()) {
-                        if (out.size >= limit || taken >= 2) break
-                        val tr = tracksArr.optJSONObject(j) ?: continue
-                        val trId = tr.optString("id").trim()
-                        val trTitle = tr.optString("title").trim()
-                        val dur = tr.optLong("duration", 0L)
-                        if (trId.isBlank() || trTitle.isBlank() || dur < 60L) continue
-                        val trArtist = tr.optJSONObject("artist")?.optString("name")?.trim().orEmpty().ifBlank { albArtist }
-                        val track =
-                            ExternalCatalogTrack(
-                                source = "deezer",
-                                externalId = "dz_$trId",
-                                artist = trArtist,
-                                title = trTitle,
-                                durationSec = dur,
-                                coverUrl = cover,
-                                isExplicit = tr.optBoolean("explicit_lyrics", false),
-                            )
-                        if (WaveQualityValidator.isRealCatalogTrack(track) && seen.add(track.externalId)) {
-                            out.add(track)
-                            taken += 1
+                    for (tr in batchTracks) {
+                        if (out.size >= limit) break
+                        if (seen.add(tr.externalId)) {
+                            out.add(tr)
                         }
                     }
                 }

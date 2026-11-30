@@ -1254,8 +1254,12 @@ fun WaveHomeScreen(
 
     fun resumeOrStartWave() {
         val conn = playerConnection ?: return
-        val excludeCurrent = setOfNotNull(currentSong?.id)
+        waveGenJob?.cancel()
         MascotEventPhrases.emitLateNightIfApplicable()
+        if (conn.restoreSavedWaveSession()) {
+            return
+        }
+        val excludeCurrent = setOfNotNull(currentSong?.id)
         val starter = aiWaveEngine.buildInstantStarterDetailed(excludeIds = excludeCurrent, limit = 40)
         if (starter.songs.isEmpty()) {
             regenerateWave()
@@ -4128,9 +4132,19 @@ fun SearchAiPlaylistCard(
         result = null
         savedToLibrary = false
         aiWaveEngine
-            .generateCustomPlaylist(query)
-            .onSuccess { built -> result = built }
-            .onFailure { err -> errorText = err.message ?: "Не удалось собрать подборку" }
+            .generateCustomPlaylist(
+                requestText = query,
+                onPartialReady = { partial ->
+                    if (partial.isNotEmpty()) {
+                        result = AiPlaylistResult(query = query, songs = partial)
+                    }
+                },
+            ).onSuccess { built -> result = built }
+            .onFailure { err ->
+                if (result == null) {
+                    errorText = err.message ?: "Не удалось собрать подборку"
+                }
+            }
         isLoading = false
     }
 
@@ -4144,6 +4158,7 @@ fun SearchAiPlaylistCard(
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
             ) {
                 Icon(
                     imageVector = MetrolistIcons.Outlined.AutoAwesome,
@@ -4157,13 +4172,17 @@ fun SearchAiPlaylistCard(
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
+                if (isLoading && result != null) {
+                    CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
+                }
             }
 
             Spacer(modifier = Modifier.height(10.dp))
 
             when {
-                isLoading -> {
+                isLoading && result == null -> {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -4173,7 +4192,7 @@ fun SearchAiPlaylistCard(
                     }
                 }
 
-                errorText != null -> {
+                errorText != null && result == null -> {
                     Text(
                         text = errorText.orEmpty(),
                         style = MaterialTheme.typography.bodySmall,

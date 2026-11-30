@@ -2477,6 +2477,8 @@ class HybridStreamResolver(
                 manualPref == TrackSourcePreference.YANDEX -> listOf("yandex") to "ручной выбор"
                 manualPref == TrackSourcePreference.VK -> listOf("vk") to "ручной выбор"
                 localCensored -> listOf("vk", "yandex") to "антицензура РФ → VK"
+                videoId.startsWith("vk_") && isRuTrack && cfg.yandexToken.isNotBlank() ->
+                    listOf("yandex", "vk") to "приоритет Я.Музыка"
                 videoId.startsWith("vk_") -> listOf("vk", "yandex") to "каталог VK"
                 videoId.startsWith("ym_") -> listOf("yandex", "vk") to "каталог Яндекса"
                 else -> listOf("yandex", "vk") to "приоритет Я.Музыка"

@@ -67,8 +67,18 @@ internal class AndroidQueueCoordinator(
     companion object {
         private const val TAG = "MusicService"
         private const val MAX_RADIO_CONTINUATION_PAGES = 10
-        private const val WAVE_REFILL_REMAINING_THRESHOLD = 2
+        private const val WAVE_REFILL_REMAINING_THRESHOLD = 6
     }
+
+    private data class SavedWaveSession(
+        val songs: List<SongItem>,
+        val currentIndex: Int,
+        val positionMs: Long,
+        val queueTitle: String,
+    )
+
+    @Volatile
+    private var savedWaveSession: SavedWaveSession? = null
 
     lateinit var transitions: AndroidQueueTransitions
     val repeatMode: StateFlow<Int> = _repeatMode.asStateFlow()
@@ -305,6 +315,44 @@ internal class AndroidQueueCoordinator(
         onSave()
     }
 
+    private fun captureWaveSessionBeforeSwitch(newQueueTitle: String?) {
+        if (isMyWaveQueue(newQueueTitle)) {
+            savedWaveSession = null
+            return
+        }
+        if (!isMyWaveQueue()) return
+        val snap = player.queueSnapshots.value
+        val items = snap.displayedItems
+        val idx = snap.currentIndex
+        if (items.isEmpty() || idx !in items.indices) return
+        savedWaveSession =
+            SavedWaveSession(
+                songs = items,
+                currentIndex = idx,
+                positionMs = player.getRealtimePositionMs().coerceAtLeast(0L),
+                queueTitle = queueTitleState.value ?: "Моя волна",
+            )
+    }
+
+    fun restoreSavedWaveSession(): Boolean {
+        val saved = savedWaveSession ?: return false
+        if (saved.songs.isEmpty() || saved.currentIndex !in saved.songs.indices) {
+            savedWaveSession = null
+            return false
+        }
+        savedWaveSession = null
+        playQueue(
+            songs = saved.songs,
+            startIndex = saved.currentIndex,
+            queueTitle = saved.queueTitle,
+            finite = false,
+            shuffleModeEnabled = false,
+            startPositionMs = saved.positionMs,
+            startPlaying = true,
+        )
+        return true
+    }
+
     fun replaceQueueSession(
         songs: List<SongItem>,
         startIndex: Int,
@@ -315,6 +363,7 @@ internal class AndroidQueueCoordinator(
     ) {
         val seed = songs.getOrNull(startIndex) ?: return
         synchronized(queueSessionLock) {
+            captureWaveSessionBeforeSwitch(queueTitle)
             resetQueueSession(seed.id, queueTitle, finite)
             this.playlistPage = playlistPage
             queuedSongIds.addAll(songs.map(SongItem::id))
@@ -838,7 +887,7 @@ internal class AndroidQueueCoordinator(
             ) { currentIndex, queue, repeatMode ->
                 val remaining = (queue.size - 1 - currentIndex).coerceAtLeast(0)
                 val waveEngine = AiWaveEngine.sharedInstance
-                val waveBusy = waveEngine != null && (waveEngine.isGeneratingWave.value || waveEngine.isEarlyBatchPending)
+                val waveBusy = waveEngine != null && (waveEngine.isWaveRequestInFlight || waveEngine.isGeneratingWave.value || waveEngine.isEarlyBatchPending)
                 val shouldRefillWave =
                     isMyWaveQueue() &&
                         !waveBusy &&
@@ -883,7 +932,7 @@ internal class AndroidQueueCoordinator(
         if (!PlaybackNetworkStateStore.current.connected && !isMyWaveQueue()) return
         if (!trigger.shouldLoadMore) return
         val waveEngine = AiWaveEngine.sharedInstance
-        if (isMyWaveQueue() && waveEngine != null && (waveEngine.isGeneratingWave.value || waveEngine.isEarlyBatchPending)) {
+        if (isMyWaveQueue() && waveEngine != null && (waveEngine.isWaveRequestInFlight || waveEngine.isGeneratingWave.value || waveEngine.isEarlyBatchPending)) {
             return
         }
         val currentSongId = trigger.currentSongId ?: return

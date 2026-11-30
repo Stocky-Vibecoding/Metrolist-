@@ -571,6 +571,8 @@ class PlayerConnection(
         }
     }
 
+    fun restoreSavedWaveSession(): Boolean = musicService?.restoreSavedWaveSession() == true
+
     private fun startWaveFromTrackId(songId: String) {
         val song =
             _currentSong.value?.takeIf { it.id == songId }

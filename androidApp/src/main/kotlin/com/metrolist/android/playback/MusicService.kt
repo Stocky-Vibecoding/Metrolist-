@@ -1012,6 +1012,8 @@ class MusicService :
         queueCoordinator.replaceUpcomingWaveQueue(songs)
     }
 
+    internal fun restoreSavedWaveSession(): Boolean = queueCoordinator.restoreSavedWaveSession()
+
     private fun finalizePreviousTrackedPlayback() {
         val prevSong = trackedSong ?: return
         if (trackedInstanceId <= 0L || trackedCompletedRecorded || trackedFinalized) return
