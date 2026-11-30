@@ -175,6 +175,7 @@ data class CustomAppConfig(
     val hybridResolverEnabled: Boolean = true,
     val preferVkForExplicit: Boolean = true,
     val cacheWaveAndDownloadLikes: Boolean = true,
+    val hqCacheCompressionEnabled: Boolean = false,
     val aiCensorshipCheckEnabled: Boolean = false,
     val yandexToken: String = "",
     val vkToken: String = "",
