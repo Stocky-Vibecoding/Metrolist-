@@ -2,6 +2,7 @@ package com.metrolist.android.custom
 
 import android.content.Context
 import android.util.Log
+import com.metrolist.shared.model.ArtistItem
 import com.metrolist.shared.model.ArtistTiny
 import com.metrolist.shared.model.SearchFilter
 import com.metrolist.shared.model.SongItem
