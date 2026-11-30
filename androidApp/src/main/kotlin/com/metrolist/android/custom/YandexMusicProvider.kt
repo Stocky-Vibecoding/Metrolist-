@@ -488,15 +488,6 @@ class YandexMusicProvider(
             }
         }
 
-        // Уровень 1 (перекрёстный Explicit): на Deezer русский трек Explicit, а на Яндексе плашка пропала
-        val isRuTrack =
-            LocalCensorshipAdvisor.hasCyrillic(reference.artist) ||
-                LocalCensorshipAdvisor.hasCyrillic(reference.title) ||
-                LocalCensorshipAdvisor.hasCyrillic(candidate.artist)
-        if (isRuTrack && reference.fromDeezer && reference.isExplicit && !candidate.isExplicit) {
-            return "потерян Explicit в Я.Музыке"
-        }
-
         return null
     }
 
