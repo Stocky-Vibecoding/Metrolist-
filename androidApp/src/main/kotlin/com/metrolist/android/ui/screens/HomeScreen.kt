@@ -221,7 +221,7 @@ fun HomeScreen(
     val offlineCachedSongIds = remember(offlineCachedSongs) { offlineCachedSongs.mapTo(HashSet()) { it.id } }
 
     val isHomeItemEnabled: (YTItem) -> Boolean =
-        remember(isOffline, cachedSongIds, offlineCachedSongIds) {
+        remember(isOffline, cachedSongIds, offlineCachedSongIds, customCacheStats) {
             { item ->
                 !isOffline ||
                     item.isAvailableOffline(cachedSongIds) ||

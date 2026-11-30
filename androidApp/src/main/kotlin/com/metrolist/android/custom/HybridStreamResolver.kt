@@ -962,7 +962,7 @@ object CustomMediaCacheManager {
                     fallbackMime
                 }
             val actualBitrate =
-                if (actualMime == "audio/mp4a-latm" && isHqCompressionEnabled()) {
+                if ((actualMime == "audio/mp4" || actualMime == "audio/mp4a-latm") && isHqCompressionEnabled()) {
                     HQ_TRANSCODE_BITRATE_BPS
                 } else {
                     resource.bitrate ?: -1
@@ -1016,9 +1016,9 @@ object CustomMediaCacheManager {
                 if (metaFile.exists()) JSONObject(metaFile.readText(Charsets.UTF_8)) else null
             }.getOrNull()
         val currentMime = metaObj?.optString("mimeType")?.takeIf { it.isNotBlank() } ?: "audio/mpeg"
-        if (currentMime.equals("audio/mp4a-latm", ignoreCase = true)) return
+        if (currentMime.equals("audio/mp4", ignoreCase = true) || currentMime.equals("audio/mp4a-latm", ignoreCase = true)) return
         val newMime = compressAudioToAac192k(audioFile, currentMime)
-        if (newMime == "audio/mp4a-latm" && metaObj != null) {
+        if ((newMime == "audio/mp4" || newMime == "audio/mp4a-latm") && metaObj != null) {
             runCatching {
                 metaObj.put("mimeType", newMime)
                 metaObj.put("bitrate", HQ_TRANSCODE_BITRATE_BPS)
@@ -1060,7 +1060,7 @@ object CustomMediaCacheManager {
                     } else {
                         0
                     }
-                if (existingBr in 1..200_000) return "audio/mp4a-latm"
+                if (existingBr in 1..200_000) return fallbackMime
             }
             extractor.selectTrack(audioTrackIdx)
 
@@ -1113,6 +1113,9 @@ object CustomMediaCacheManager {
             var inputDone = false
             var decoderDone = false
             var encoderEos = false
+            var abortedOnStall = false
+            var idleDecoderAfterInput = 0
+            var totalLoopIterations = 0
             val decInfo = android.media.MediaCodec.BufferInfo()
             val encInfo = android.media.MediaCodec.BufferInfo()
             val timeoutUs = 10_000L
@@ -1160,6 +1163,11 @@ object CustomMediaCacheManager {
             }
 
             while (!decoderDone) {
+                totalLoopIterations += 1
+                if (totalLoopIterations > 120_000) {
+                    abortedOnStall = true
+                    break
+                }
                 if (!inputDone) {
                     val inIdx = dec.dequeueInputBuffer(timeoutUs)
                     if (inIdx >= 0) {
@@ -1177,6 +1185,7 @@ object CustomMediaCacheManager {
 
                 val decOutIdx = dec.dequeueOutputBuffer(decInfo, timeoutUs)
                 if (decOutIdx >= 0) {
+                    idleDecoderAfterInput = 0
                     val decodedBuf = dec.getOutputBuffer(decOutIdx)
                     if (decodedBuf != null && decInfo.size > 0) {
                         var offset = decInfo.offset
@@ -1234,15 +1243,22 @@ object CustomMediaCacheManager {
                     }
                 } else {
                     drainEncoder(waitForEos = false)
+                    if (inputDone) {
+                        idleDecoderAfterInput += 1
+                        if (idleDecoderAfterInput >= 150) {
+                            abortedOnStall = true
+                            break
+                        }
+                    }
                 }
             }
 
             if (muxerStarted) {
                 mux.stop()
             }
-            if (outTmp.exists() && outTmp.length() > 16_384L && outTmp.length() < audioFile.length()) {
+            if (!abortedOnStall && outTmp.exists() && outTmp.length() > 16_384L && outTmp.length() < audioFile.length()) {
                 if (audioFile.delete() && (outTmp.renameTo(audioFile) || outTmp.copyTo(audioFile, overwrite = true).let { outTmp.delete(); true })) {
-                    return "audio/mp4a-latm"
+                    return "audio/mp4"
                 }
             }
             outTmp.delete()

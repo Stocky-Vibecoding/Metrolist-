@@ -572,11 +572,8 @@ class CustomCatalogProvider(
                 }
             }
 
-            val fallbackCatalogTracks =
-                parseVkAudioArray(catalogResp?.optJSONArray("audios"), rejectUnavailableUrl = true).take(24)
-
             VkHomeBundle(
-                recs = recs.ifEmpty { popular }.ifEmpty { fallbackCatalogTracks },
+                recs = recs.ifEmpty { popular },
                 popular = popular,
                 newReleases = newReleases,
                 artists = vkArtists.take(18),
