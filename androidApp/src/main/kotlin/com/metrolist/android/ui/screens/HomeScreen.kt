@@ -194,9 +194,11 @@ fun HomeScreen(
         CustomHomeShelvesBridge.requestLoad(force = false)
     }
 
-    // Если на диске лежал старый снимок без новых полок — разово подгружаем свежий
+    // Если на диске лежал старый снимок без артистов/новинок — разово подгружаем свежий
     LaunchedEffect(snapshot.updatedAtMs, isOffline) {
-        if (!isOffline && !refreshedLegacySnapshot && snapshot.updatedAtMs > 0L && snapshot.yandexNewReleases.isEmpty()) {
+        if (!isOffline && !refreshedLegacySnapshot && snapshot.updatedAtMs > 0L &&
+            (snapshot.yandexNewReleases.isEmpty() || snapshot.yandexArtists.isEmpty())
+        ) {
             refreshedLegacySnapshot = true
             CustomHomeShelvesBridge.requestLoad(force = true)
         }
@@ -228,12 +230,17 @@ fun HomeScreen(
     val yandexNewSongs = remember(snapshot.yandexNewReleases) { snapshot.yandexNewReleases.map { it.toSongItem() }.distinctBy { it.id } }
     val yandexDailySongs = remember(snapshot.yandexDailyTracks) { snapshot.yandexDailyTracks.map { it.toSongItem() }.distinctBy { it.id } }
     val yandexPremiereSongs = remember(snapshot.yandexPremiereTracks) { snapshot.yandexPremiereTracks.map { it.toSongItem() }.distinctBy { it.id } }
+    val yandexDejaVuSongs = remember(snapshot.yandexDejaVuTracks) { snapshot.yandexDejaVuTracks.map { it.toSongItem() }.distinctBy { it.id } }
+    val yandexArtistItems = remember(snapshot.yandexArtists) { snapshot.yandexArtists.map { it.toArtistItem() }.distinctBy { it.id } }
 
     val vkRecSongs = remember(snapshot.vkChart) { snapshot.vkChart.map { it.toSongItem() }.distinctBy { it.id } }
     val vkPopSongs = remember(snapshot.vkPopular) { snapshot.vkPopular.map { it.toSongItem() }.distinctBy { it.id } }
-    val vkMySongs = remember(snapshot.vkMyMusic) { snapshot.vkMyMusic.map { it.toSongItem() }.distinctBy { it.id } }
+    val vkNewSongs = remember(snapshot.vkNewReleases) { snapshot.vkNewReleases.map { it.toSongItem() }.distinctBy { it.id } }
+    val vkArtistItems = remember(snapshot.vkArtists) { snapshot.vkArtists.map { it.toArtistItem() }.distinctBy { it.id } }
 
     val deezerSongs = remember(snapshot.deezerChart) { snapshot.deezerChart.map { it.toSongItem() }.distinctBy { it.id } }
+    val deezerNewSongs = remember(snapshot.deezerNewReleases) { snapshot.deezerNewReleases.map { it.toSongItem() }.distinctBy { it.id } }
+    val deezerArtistItems = remember(snapshot.deezerArtists) { snapshot.deezerArtists.map { it.toArtistItem() }.distinctBy { it.id } }
     val radarSongs = remember(snapshot.releaseRadar) { snapshot.releaseRadar.map { it.toSongItem() }.distinctBy { it.id } }
 
     val customSourceShelves: List<HomeShelf>? =
@@ -243,12 +250,18 @@ fun HomeScreen(
             yandexNewSongs,
             yandexDailySongs,
             yandexPremiereSongs,
+            yandexDejaVuSongs,
+            yandexArtistItems,
             snapshot.yandexDailyTitle,
             snapshot.yandexPremiereTitle,
+            snapshot.yandexDejaVuTitle,
             vkRecSongs,
             vkPopSongs,
-            vkMySongs,
+            vkNewSongs,
+            vkArtistItems,
             deezerSongs,
+            deezerNewSongs,
+            deezerArtistItems,
             radarSongs,
             offlineCachedSongs,
         ) {
@@ -268,19 +281,6 @@ fun HomeScreen(
                                 ),
                             )
                         }
-                        if (yandexChartSongs.isNotEmpty()) {
-                            add(
-                                HomeShelf(
-                                    key = "ym_chart_grid",
-                                    title = "Чарт Я.Музыки",
-                                    items = yandexChartSongs,
-                                    style = HomeShelfStyle.SONG_GRID,
-                                    headerAction = HomeShelfHeaderAction.PLAY_ALL,
-                                    rows = 4,
-                                    compactRows = true,
-                                ),
-                            )
-                        }
                         if (yandexDailySongs.isNotEmpty()) {
                             add(
                                 HomeShelf(
@@ -294,11 +294,34 @@ fun HomeScreen(
                                 ),
                             )
                         }
+                        if (yandexChartSongs.isNotEmpty()) {
+                            add(
+                                HomeShelf(
+                                    key = "ym_chart_grid",
+                                    title = "Чарт Я.Музыки",
+                                    items = yandexChartSongs,
+                                    style = HomeShelfStyle.SONG_GRID,
+                                    headerAction = HomeShelfHeaderAction.PLAY_ALL,
+                                    rows = 4,
+                                    compactRows = true,
+                                ),
+                            )
+                        }
+                        if (yandexArtistItems.isNotEmpty()) {
+                            add(
+                                HomeShelf(
+                                    key = "ym_artists_carousel",
+                                    title = "Артисты Я.Музыки",
+                                    items = yandexArtistItems,
+                                    style = HomeShelfStyle.CAROUSEL,
+                                ),
+                            )
+                        }
                         if (yandexNewSongs.isNotEmpty()) {
                             add(
                                 HomeShelf(
                                     key = "ym_new_releases_carousel",
-                                    title = "Новые релизы Я.Музыки",
+                                    title = "Новые релизы",
                                     items = yandexNewSongs,
                                     style = HomeShelfStyle.CAROUSEL,
                                     headerAction = HomeShelfHeaderAction.PLAY_ALL,
@@ -311,6 +334,19 @@ fun HomeScreen(
                                     key = "ym_premiere_grid",
                                     title = snapshot.yandexPremiereTitle,
                                     items = yandexPremiereSongs,
+                                    style = HomeShelfStyle.SONG_GRID,
+                                    headerAction = HomeShelfHeaderAction.PLAY_ALL,
+                                    rows = 4,
+                                    compactRows = true,
+                                ),
+                            )
+                        }
+                        if (yandexDejaVuSongs.isNotEmpty()) {
+                            add(
+                                HomeShelf(
+                                    key = "ym_dejavu_grid",
+                                    title = snapshot.yandexDejaVuTitle,
+                                    items = yandexDejaVuSongs,
                                     style = HomeShelfStyle.SONG_GRID,
                                     headerAction = HomeShelfHeaderAction.PLAY_ALL,
                                     rows = 4,
@@ -361,7 +397,7 @@ fun HomeScreen(
                             add(
                                 HomeShelf(
                                     key = "vk_popular_grid",
-                                    title = "Популярное VK",
+                                    title = "Чарт и популярное VK",
                                     items = vkPopSongs,
                                     style = HomeShelfStyle.SONG_GRID,
                                     headerAction = HomeShelfHeaderAction.PLAY_ALL,
@@ -370,12 +406,22 @@ fun HomeScreen(
                                 ),
                             )
                         }
-                        if (vkMySongs.isNotEmpty()) {
+                        if (vkArtistItems.isNotEmpty()) {
                             add(
                                 HomeShelf(
-                                    key = "vk_my_music_carousel",
-                                    title = "Моя музыка VK",
-                                    items = vkMySongs,
+                                    key = "vk_artists_carousel",
+                                    title = "Артисты VK",
+                                    items = vkArtistItems,
+                                    style = HomeShelfStyle.CAROUSEL,
+                                ),
+                            )
+                        }
+                        if (vkNewSongs.isNotEmpty()) {
+                            add(
+                                HomeShelf(
+                                    key = "vk_new_releases_carousel",
+                                    title = "Новинки VK",
+                                    items = vkNewSongs,
                                     style = HomeShelfStyle.CAROUSEL,
                                     headerAction = HomeShelfHeaderAction.PLAY_ALL,
                                 ),
@@ -417,6 +463,27 @@ fun HomeScreen(
                                     headerAction = HomeShelfHeaderAction.PLAY_ALL,
                                     rows = 4,
                                     compactRows = true,
+                                ),
+                            )
+                        }
+                        if (deezerArtistItems.isNotEmpty()) {
+                            add(
+                                HomeShelf(
+                                    key = "dz_artists_carousel",
+                                    title = "Топ артистов • Deezer",
+                                    items = deezerArtistItems,
+                                    style = HomeShelfStyle.CAROUSEL,
+                                ),
+                            )
+                        }
+                        if (deezerNewSongs.isNotEmpty()) {
+                            add(
+                                HomeShelf(
+                                    key = "dz_new_releases_carousel",
+                                    title = "Новые релизы • Deezer",
+                                    items = deezerNewSongs,
+                                    style = HomeShelfStyle.CAROUSEL,
+                                    headerAction = HomeShelfHeaderAction.PLAY_ALL,
                                 ),
                             )
                         }
