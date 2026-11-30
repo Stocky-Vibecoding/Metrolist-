@@ -492,7 +492,8 @@ class CustomCatalogProvider(
             val popular = extractTracks(popRoot)
             delay(320L)
 
-            // Из catalog.getAudio вытаскиваем новинки и карточки артистов с фото
+            // Для «Новинок VK» берём свежие каталожные треки из чарта/популярного, которых нет в «Рекомендациях»,
+            // НЕ подтягивая личные аудиозаписи пользователя из catalog.getAudio
             val catalogRoot =
                 callVkRaw(
                     listOf(
@@ -500,13 +501,12 @@ class CustomCatalogProvider(
                     ),
                 )
             val catalogResp = catalogRoot?.optJSONObject("response")
-            val catalogTracks = parseVkAudioArray(catalogResp?.optJSONArray("audios"), rejectUnavailableUrl = true)
             val seenTrackIds = (recs + popular).mapTo(HashSet()) { it.externalId }
             val newReleases =
-                catalogTracks
+                popular
                     .filter { it.externalId !in seenTrackIds && WaveQualityValidator.isRealCatalogTrack(it) }
                     .take(20)
-                    .ifEmpty { catalogTracks.take(20) }
+                    .ifEmpty { popular.take(20) }
 
             val vkArtists = mutableListOf<ExternalCatalogArtist>()
             val seenArtistKeys = HashSet<String>()
@@ -562,8 +562,11 @@ class CustomCatalogProvider(
                 }
             }
 
+            val fallbackCatalogTracks =
+                parseVkAudioArray(catalogResp?.optJSONArray("audios"), rejectUnavailableUrl = true).take(24)
+
             VkHomeBundle(
-                recs = recs.ifEmpty { catalogTracks.take(24) },
+                recs = recs.ifEmpty { popular }.ifEmpty { fallbackCatalogTracks },
                 popular = popular,
                 newReleases = newReleases,
                 artists = vkArtists.take(18),
