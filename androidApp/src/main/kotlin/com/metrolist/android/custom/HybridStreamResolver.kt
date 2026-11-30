@@ -398,12 +398,15 @@ object LastFmOfflineBuffer {
 }
 
 object CustomMediaCacheManager {
-    /** Строгий FIFO-лимит 4 ГБ строго внутри приватной памяти приложения. */
-    const val MAX_WAVE_CACHE_BYTES = 4L * 1024L * 1024L * 1024L
+    /** Общий бюджет 4 ГБ: 3 ГБ на очередь/волну (FIFO) + 1 ГБ на защищённые лайки (последние 100 треков с перезаписью). */
+    const val MAX_WAVE_CACHE_BYTES = 3L * 1024L * 1024L * 1024L
+    const val MAX_LIKED_CACHE_BYTES = 1L * 1024L * 1024L * 1024L
+    const val MAX_LIKED_TRACKS = 100
     private const val TAG = "CustomMediaCache"
     private const val UNSTABLE_WINDOW_MS = 10 * 60 * 1_000L
     private const val NORMAL_PRELOAD_COUNT = 3
     private const val UNSTABLE_PRELOAD_COUNT = 6
+    private const val HQ_TRANSCODE_BITRATE_BPS = 192_000
 
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeDownloads = ConcurrentHashMap.newKeySet<String>()
@@ -440,8 +443,13 @@ object CustomMediaCacheManager {
         val lDir = File(appContext.filesDir, "custom_liked_downloads").apply { mkdirs() }
         waveCacheDir = wDir
         likedDownloadsDir = lDir
+        trimDirToLimit(wDir, MAX_WAVE_CACHE_BYTES)
+        trimLikedDirToLimit(lDir, MAX_LIKED_CACHE_BYTES, MAX_LIKED_TRACKS)
         refreshStatsAsync()
     }
+
+    fun isHqCompressionEnabled(): Boolean =
+        CustomConfigStore.sharedInstance?.current?.hqCacheCompressionEnabled == true
 
     fun recordNetworkFailure() {
         val now = System.currentTimeMillis()
