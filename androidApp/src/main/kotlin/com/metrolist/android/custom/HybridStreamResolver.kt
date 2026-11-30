@@ -650,25 +650,37 @@ object CustomMediaCacheManager {
         if (song.id.isBlank() || song.isLocal || song.isLive || song.isPodcast) return
         val safe = safeKey(song.id)
         val dstAudio = File(dir, "$safe.audio")
-        if (dstAudio.exists() && dstAudio.length() > 16_384L) return
         if (!activeDownloads.add("like::$safe")) return
 
         ioScope.launch {
             try {
+                if (dstAudio.exists() && dstAudio.length() > 16_384L && !isHqCompressionEnabled()) {
+                    touchMetaTimestamp(dir, safe)
+                    trimLikedDirToLimit(dir, MAX_LIKED_CACHE_BYTES)
+                    refreshStats()
+                    return@launch
+                }
+
                 val waveDir = waveCacheDir
-                if (waveDir != null) {
+                if (waveDir != null && !isHqCompressionEnabled()) {
                     val cachedAudio = File(waveDir, "$safe.audio")
                     val cachedMeta = File(waveDir, "$safe.json")
                     if (cachedAudio.exists() && cachedAudio.length() > 16_384L) {
-                        runCatching {
-                            val tmpDst = File(dir, "$safe.tmp")
-                            cachedAudio.copyTo(tmpDst, overwrite = true)
-                            if (!tmpDst.renameTo(dstAudio)) {
-                                tmpDst.copyTo(dstAudio, overwrite = true)
-                                tmpDst.delete()
-                            }
-                            if (cachedMeta.exists()) cachedMeta.copyTo(File(dir, "$safe.json"), overwrite = true)
-                        }.onSuccess {
+                        val movedOk =
+                            runCatching {
+                                val tmpDst = File(dir, "$safe.tmp")
+                                cachedAudio.copyTo(tmpDst, overwrite = true)
+                                if (!tmpDst.renameTo(dstAudio)) {
+                                    tmpDst.copyTo(dstAudio, overwrite = true)
+                                    tmpDst.delete()
+                                }
+                                if (cachedMeta.exists()) {
+                                    cachedMeta.copyTo(File(dir, "$safe.json"), overwrite = true)
+                                }
+                                touchMetaTimestamp(dir, safe)
+                            }.isSuccess
+                        if (movedOk) {
+                            trimLikedDirToLimit(dir, MAX_LIKED_CACHE_BYTES)
                             refreshStats()
                             return@launch
                         }
@@ -680,6 +692,7 @@ object CustomMediaCacheManager {
                         ?: HybridStreamResolver.resolveDirectForCache(song)?.takeIf { isDirectlyCacheable(it) }
                         ?: return@launch
                 if (downloadToDir(dir, safe, song, targetResource, vibeTag = vibeTag)) {
+                    trimLikedDirToLimit(dir, MAX_LIKED_CACHE_BYTES)
                     refreshStats()
                 }
             } finally {
