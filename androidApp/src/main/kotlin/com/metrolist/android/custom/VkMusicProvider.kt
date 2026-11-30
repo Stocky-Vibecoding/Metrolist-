@@ -424,7 +424,7 @@ class VkMusicProvider(
         val rawStored = configStore.current.vkToken
         val token = VkWebSession.resolveAccessToken(rawStored) ?: return null
 
-        val profilesToTry = (listOf(activeProfile) + CLIENT_PROFILES).distinctBy { "${it.host}_${it.userAgent}_${it.apiVersion}" }
+        val profilesToTry = (listOf(activeProfile) + CLIENT_PROFILES).distinctBy { "${it.host}_${it.userAgent}_${it.apiVersion}" }.take(3)
         for (profile in profilesToTry) {
             if (System.currentTimeMillis() < floodCooldownUntilMs) return null
             val outcome =
@@ -438,7 +438,7 @@ class VkMusicProvider(
                             accessToken = token,
                             userAgent = profile.userAgent,
                             clientId = profile.clientId,
-                            timeoutMs = 6_000,
+                            timeoutMs = 3_500,
                         )
                     if (!response.isSuccess) {
                         DirectLookupResult.RetryNext
