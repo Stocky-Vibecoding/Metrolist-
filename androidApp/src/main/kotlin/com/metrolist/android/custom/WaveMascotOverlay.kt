@@ -1939,9 +1939,15 @@ private fun AnimatedWaveMascotStage(
     val eqTick = remember { mutableLongStateOf(0L) }
     val kickCounter = remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(isPlaying, isStageVisible) {
-        if (!isPlaying || !isStageVisible) {
-            while (isActive && isStageVisible) {
+    val useVideoMascot = showMascot && CustomMascotAssets.hasVideoMascot
+
+    LaunchedEffect(isPlaying, isStageVisible, useVideoMascot) {
+        if (!isPlaying || !isStageVisible || useVideoMascot) {
+            if (useVideoMascot) {
+                bassEnergy.floatValue = 0f
+                beatKick.floatValue = 0f
+            }
+            while (isActive && isStageVisible && !useVideoMascot) {
                 bassEnergy.floatValue = (bassEnergy.floatValue * 0.85f).coerceAtLeast(0f)
                 beatKick.floatValue = (beatKick.floatValue * 0.80f).coerceAtLeast(0f)
                 var maxBar = 0f
