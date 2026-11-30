@@ -3233,7 +3233,7 @@ fun CustomEngineSettingsContent(
                             title = "Кэш 4 ГБ (3 ГБ волна + 1 ГБ лайки)",
                             description =
                                 "Волна: ${CustomMediaCacheManager.formatSize(cacheStats.waveCacheBytes)} / 3 ГБ (${cacheStats.waveCacheCount}) • " +
-                                    "Лайки: ${CustomMediaCacheManager.formatSize(cacheStats.likedDownloadsBytes)} / 1 ГБ (${cacheStats.likedDownloadsCount}, до 100 посл.)",
+                                    "Лайки: ${CustomMediaCacheManager.formatSize(cacheStats.likedDownloadsBytes)} / 1 ГБ (${cacheStats.likedDownloadsCount})",
                             checked = cfg.cacheWaveAndDownloadLikes,
                             onCheckedChange = { v -> configStore.update { it.copy(cacheWaveAndDownloadLikes = v) } },
                         ),
