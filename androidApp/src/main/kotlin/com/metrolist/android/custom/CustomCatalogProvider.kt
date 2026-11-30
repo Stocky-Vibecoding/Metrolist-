@@ -862,6 +862,11 @@ class CustomCatalogProvider(
         }
 
     suspend fun fetchYandexChart(limit: Int = 25): List<ExternalCatalogTrack> =
+        fetchYandexChartWithArtists(limit).first
+
+    suspend fun fetchYandexChartWithArtists(
+        limit: Int = 25,
+    ): Pair<List<ExternalCatalogTrack>, List<ExternalCatalogArtist>> =
         withContext(Dispatchers.IO) {
             val token = sanitizeYandexToken(configStore.current.yandexToken)
             val headers =
@@ -872,24 +877,56 @@ class CustomCatalogProvider(
                 }
             try {
                 val resp = CustomHttp.get("${yandexApiBase()}/landing3/chart", headers = headers, timeoutMs = 10_000)
-                if (!resp.isSuccess) return@withContext emptyList()
+                if (!resp.isSuccess) return@withContext emptyList<ExternalCatalogTrack>() to emptyList()
                 val chartTracks =
                     JSONObject(resp.body)
                         .optJSONObject("result")
                         ?.optJSONObject("chart")
                         ?.optJSONArray("tracks")
-                        ?: return@withContext emptyList()
+                        ?: return@withContext emptyList<ExternalCatalogTrack>() to emptyList()
 
-                buildList {
-                    for (i in 0 until minOf(chartTracks.length(), limit)) {
-                        val trackObj = chartTracks.optJSONObject(i)?.optJSONObject("track") ?: continue
-                        parseYandexTrack(trackObj)?.let(::add)
+                val tracks = mutableListOf<ExternalCatalogTrack>()
+                val artists = mutableListOf<ExternalCatalogArtist>()
+                val seenArtistKeys = HashSet<String>()
+
+                for (i in 0 until minOf(chartTracks.length(), maxOf(limit, 35))) {
+                    val trackObj = chartTracks.optJSONObject(i)?.optJSONObject("track") ?: continue
+                    val parsed = parseYandexTrack(trackObj)
+                    if (parsed != null && tracks.size < limit) {
+                        tracks.add(parsed)
+                    }
+                    if (artists.size < 18) {
+                        val artArr = trackObj.optJSONArray("artists")
+                        if (artArr != null) {
+                            for (a in 0 until artArr.length()) {
+                                val aObj = artArr.optJSONObject(a) ?: continue
+                                val aName = aObj.optString("name").trim()
+                                val aId = aObj.optString("id").trim()
+                                if (aName.length < 2) continue
+                                val norm = CustomConfigStore.buildArtistKey(aName)
+                                if (norm.isBlank() || !seenArtistKeys.add(norm)) continue
+                                val aCoverUri =
+                                    aObj.optJSONObject("cover")?.optString("uri").orEmpty()
+                                        .ifBlank { aObj.optString("ogImage") }
+                                val avatar = formatYandexCover(aCoverUri) ?: parsed?.coverUrl
+                                artists.add(
+                                    ExternalCatalogArtist(
+                                        source = "yandex",
+                                        externalId = if (aId.isNotBlank()) "ym_art_$aId" else "",
+                                        name = aName,
+                                        imageUrl = avatar,
+                                    ),
+                                )
+                                if (artists.size >= 18) break
+                            }
+                        }
                     }
                 }
+                tracks to artists
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                emptyList()
+                emptyList<ExternalCatalogTrack>() to emptyList()
             }
         }
 
