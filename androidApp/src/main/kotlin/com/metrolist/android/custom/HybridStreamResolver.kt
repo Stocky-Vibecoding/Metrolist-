@@ -398,10 +398,9 @@ object LastFmOfflineBuffer {
 }
 
 object CustomMediaCacheManager {
-    /** Общий бюджет 4 ГБ: 3 ГБ на очередь/волну (FIFO) + 1 ГБ на защищённые лайки (последние 100 треков с перезаписью). */
+    /** Общий бюджет 4 ГБ: 3 ГБ на очередь/волну (FIFO) + 1 ГБ на защищённые лайки (ограничение только по объёму с перезаписью). */
     const val MAX_WAVE_CACHE_BYTES = 3L * 1024L * 1024L * 1024L
     const val MAX_LIKED_CACHE_BYTES = 1L * 1024L * 1024L * 1024L
-    const val MAX_LIKED_TRACKS = 100
     private const val TAG = "CustomMediaCache"
     private const val UNSTABLE_WINDOW_MS = 10 * 60 * 1_000L
     private const val NORMAL_PRELOAD_COUNT = 3
@@ -444,7 +443,7 @@ object CustomMediaCacheManager {
         waveCacheDir = wDir
         likedDownloadsDir = lDir
         trimDirToLimit(wDir, MAX_WAVE_CACHE_BYTES)
-        trimLikedDirToLimit(lDir, MAX_LIKED_CACHE_BYTES, MAX_LIKED_TRACKS)
+        trimLikedDirToLimit(lDir, MAX_LIKED_CACHE_BYTES)
         refreshStatsAsync()
     }
 
