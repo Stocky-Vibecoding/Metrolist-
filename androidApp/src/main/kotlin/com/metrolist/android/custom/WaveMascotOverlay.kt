@@ -3230,12 +3230,21 @@ fun CustomEngineSettingsContent(
                     add(
                         customSwitchItem(
                             icon = MetrolistIcons.Outlined.Storage,
-                            title = "Кэш 4 ГБ (FIFO) и защита лайков",
+                            title = "Кэш 4 ГБ (3 ГБ волна + 1 ГБ лайки)",
                             description =
-                                "Волна: ${CustomMediaCacheManager.formatSize(cacheStats.waveCacheBytes)} / 4 ГБ (${cacheStats.waveCacheCount}) • " +
-                                    "Лайки: ${CustomMediaCacheManager.formatSize(cacheStats.likedDownloadsBytes)} (${cacheStats.likedDownloadsCount})",
+                                "Волна: ${CustomMediaCacheManager.formatSize(cacheStats.waveCacheBytes)} / 3 ГБ (${cacheStats.waveCacheCount}) • " +
+                                    "Лайки: ${CustomMediaCacheManager.formatSize(cacheStats.likedDownloadsBytes)} / 1 ГБ (${cacheStats.likedDownloadsCount}, до 100 посл.)",
                             checked = cfg.cacheWaveAndDownloadLikes,
                             onCheckedChange = { v -> configStore.update { it.copy(cacheWaveAndDownloadLikes = v) } },
+                        ),
+                    )
+                    add(
+                        customSwitchItem(
+                            icon = MetrolistIcons.Outlined.Tune,
+                            title = "Сжатие в кэше (AAC 192 kbps)",
+                            description = "Уменьшает размер файлов в кэше без заметной потери качества",
+                            checked = cfg.hqCacheCompressionEnabled,
+                            onCheckedChange = { v -> configStore.update { it.copy(hqCacheCompressionEnabled = v) } },
                         ),
                     )
                     add(
