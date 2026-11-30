@@ -337,17 +337,23 @@ class DeezerReferenceClient {
             }
         }
 
-    /** Свежие релизы из альбомного чарта Deezer (развёрнутые в реальные треки). */
+    /** Свежие релизы из витрины новинок Deezer (с реальной датой выхода каждого альбома). */
     suspend fun fetchNewReleaseTracks(limit: Int = 20): List<ExternalCatalogTrack> =
         withContext(Dispatchers.IO) {
             try {
-                val url = "${apiBaseUrl()}/chart/0/albums?limit=12"
-                val response = CustomHttp.get(url, timeoutMs = 6_000)
-                if (!response.isSuccess) return@withContext emptyList()
-                val data = JSONObject(response.body).optJSONArray("data") ?: return@withContext emptyList()
+                val primaryResp = CustomHttp.get("${apiBaseUrl()}/editorial/0/releases?limit=16", timeoutMs = 6_000)
+                val primaryData = if (primaryResp.isSuccess) JSONObject(primaryResp.body).optJSONArray("data") else null
+                val data =
+                    if (primaryData != null && primaryData.length() > 0) {
+                        primaryData
+                    } else {
+                        val fallbackResp = CustomHttp.get("${apiBaseUrl()}/chart/0/albums?limit=12", timeoutMs = 6_000)
+                        if (fallbackResp.isSuccess) JSONObject(fallbackResp.body).optJSONArray("data") else null
+                    } ?: return@withContext emptyList()
+
                 val out = mutableListOf<ExternalCatalogTrack>()
                 val seen = HashSet<String>()
-                for (i in 0 until minOf(data.length(), 10)) {
+                for (i in 0 until minOf(data.length(), 14)) {
                     if (out.size >= limit) break
                     val alb = data.optJSONObject(i) ?: continue
                     val albId = alb.optString("id").trim()
@@ -359,17 +365,27 @@ class DeezerReferenceClient {
                     val cover =
                         alb.optString("cover_xl").takeIf { it.isNotBlank() }
                             ?: alb.optString("cover_big").takeIf { it.isNotBlank() }
-                    val trResp =
+                    val (listYear, listDateMs) = parseIsoReleaseDate(alb.optString("release_date"))
+
+                    // Один запрос /album/{id} возвращает и release_date, и tracks.data
+                    val albResp =
                         try {
-                            CustomHttp.get("${apiBaseUrl()}/album/$albId/tracks?limit=4", timeoutMs = 3_500)
+                            CustomHttp.get("${apiBaseUrl()}/album/$albId", timeoutMs = 3_500)
                         } catch (e: CancellationException) {
                             throw e
                         } catch (_: Exception) {
                             null
                         }
-                    val tracksArr =
-                        if (trResp?.isSuccess == true) JSONObject(trResp.body).optJSONArray("data") else null
-                    if (tracksArr == null) continue
+                    val albObj = if (albResp?.isSuccess == true) runCatching { JSONObject(albResp.body) }.getOrNull() else null
+                    val tracksArr = albObj?.optJSONObject("tracks")?.optJSONArray("data") ?: continue
+                    val (detailYear, detailDateMs) = parseIsoReleaseDate(albObj.optString("release_date"))
+                    val relYear = detailYear ?: listYear
+                    val relDateMs = detailDateMs ?: listDateMs
+                    val effectiveCover =
+                        cover
+                            ?: albObj.optString("cover_xl").takeIf { it.isNotBlank() }
+                            ?: albObj.optString("cover_big").takeIf { it.isNotBlank() }
+
                     var taken = 0
                     for (j in 0 until tracksArr.length()) {
                         if (out.size >= limit || taken >= 2) break
@@ -386,8 +402,10 @@ class DeezerReferenceClient {
                                 artist = trArtist,
                                 title = trTitle,
                                 durationSec = dur,
-                                coverUrl = cover,
-                                isExplicit = tr.optBoolean("explicit_lyrics", false),
+                                coverUrl = effectiveCover,
+                                isExplicit = tr.optBoolean("explicit_lyrics", albObj.optBoolean("explicit_lyrics", false)),
+                                releaseYear = relYear,
+                                releaseDateMs = relDateMs,
                             )
                         if (WaveQualityValidator.isRealCatalogTrack(track) && seen.add(track.externalId)) {
                             out.add(track)
