@@ -1032,8 +1032,8 @@ class CustomCatalogProvider(
         }
 
     suspend fun fetchVkPopular(limit: Int = 25): List<ExternalCatalogTrack> {
-        val (recs, pop, mine) = fetchVkHomeBundle()
-        return (recs.ifEmpty { pop }.ifEmpty { mine }).take(limit)
+        val bundle = fetchVkHomeBundle()
+        return (bundle.recs.ifEmpty { bundle.popular }.ifEmpty { bundle.newReleases }).take(limit)
     }
 
     private suspend fun syncFetchedTracks(
