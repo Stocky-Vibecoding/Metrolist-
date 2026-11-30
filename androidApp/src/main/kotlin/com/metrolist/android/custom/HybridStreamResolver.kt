@@ -1025,7 +1025,12 @@ object CustomMediaCacheManager {
 object LocalCensorshipAdvisor {
     private val learnedArtists = ConcurrentHashMap.newKeySet<String>()
 
-    private val knownRuCensoredArtists =
+    /**
+     * Только гарантированно заблокированные, удалённые или тотально цензурированные
+     * в Я.Музыке артисты (иноагенты, изъятые каталоги). Остальных РУ-артистов
+     * проверяем в Я.Музыке по факту (длительность, доступность, потеря Explicit).
+     */
+    private val hardCensoredRuArtists =
         setOf(
             "паша техник",
             "pasha tehnik",
@@ -1037,15 +1042,40 @@ object LocalCensorshipAdvisor {
             "оксимирон",
             "morgenshtern",
             "моргенштерн",
-            "скриптонит",
+            "ic3peak",
+            "noize mc",
+            "порнофильмы",
+            "face",
+            "кровосток",
+            "земфира",
+            "zemfira",
+            "монеточка",
+            "monetochka",
+            "би 2",
+            "bi 2",
+            "ддт",
+            "максим покровский",
+            "ногу свело",
+            "little big",
+            "алишер",
             "kizaru",
             "кизару",
+            "цинк уродов",
+            "красная плесень",
+        )
+
+    /**
+     * Русскоязычные артисты с латинским написанием (чтобы не улетали в зарубежный YTM-каскад,
+     * а сначала искались в Я.Музыке 320 kbps).
+     */
+    private val knownRuLatinArtists =
+        setOf(
+            "scriptonite",
             "big baby tape",
             "friendly thug",
             "friendly thug 52 ngg",
             "alblak",
             "alblak 52",
-            "платина",
             "og buda",
             "163onmyneck",
             "bushido zho",
@@ -1057,30 +1087,12 @@ object LocalCensorshipAdvisor {
             "gspd",
             "cmh",
             "lida",
-            "инстасамка",
             "instasamka",
-            "каспийский груз",
-            "гуф",
             "guf",
-            "ноггано",
-            "ак 47",
-            "рыночные отношения",
-            "полумягкие",
-            "слава кпсс",
-            "замай",
             "pyrokinesis",
             "atl",
             "horus",
-            "хаски",
-            "кровосток",
-            "ленинград",
-            "сектор газа",
-            "красная плесень",
             "2rbina 2rista",
-            "ic3peak",
-            "noize mc",
-            "порнофильмы",
-            "face",
             "gone fludd",
             "thrill pill",
             "lovv66",
@@ -1089,21 +1101,80 @@ object LocalCensorshipAdvisor {
             "heronwater",
             "saluki",
             "obladaet",
-            "масло черного тмина",
-            "блэк бакарди",
-            "пошлая молли",
-            "кишлак",
-            "три дня дождя",
-            "дк",
             "dk",
             "aarne",
             "villian",
             "madk1d",
             "blago white",
             "mag luzi",
-            "цинк уродов",
             "a v g",
             "avg",
+            "sqwoz bab",
+            "markul",
+            "macan",
+            "miyagi",
+            "andy panda",
+            "endspiel",
+            "basta",
+            "feduk",
+            "eldzhey",
+            "mot",
+            "jony",
+            "mzlff",
+            "kai angel",
+            "9mice",
+            "toxi",
+            "toxix",
+            "toxis",
+            "rockets",
+            "rocket",
+            "lildrughill",
+            "polyana",
+            "semee",
+            "seemee",
+            "yungway",
+            "mellowbite",
+            "104",
+            "truwer",
+            "t fest",
+            "tfest",
+            "niletto",
+            "hammali",
+            "navai",
+            "rakhim",
+            "slava marlow",
+            "dora",
+            "dead blonde",
+            "serebro",
+            "zivert",
+            "artik",
+            "asti",
+            "anna asti",
+            "mona",
+            "xolidayboy",
+            "ram",
+            "booker",
+            "st",
+            "l one",
+            "kasta",
+            "smoky mo",
+            "jah khalib",
+            "rem digga",
+            "bumble beezy",
+            "thomas mraz",
+            "jeembo",
+            "tveth",
+            "dep0",
+            "white punk",
+            "sqwore",
+            "17 seventeen",
+            "shadowraze",
+            "zxcursed",
+            "kaito shoma",
+            "kordhell",
+            "playaphonk",
+            "dvrst",
+            "interworld",
         )
 
     fun hasCyrillic(text: String): Boolean =
@@ -1136,7 +1207,8 @@ object LocalCensorshipAdvisor {
     ): Boolean {
         if (hasCyrillic(artist) || hasCyrillic(title)) return true
         if (artist.isBlank()) return false
-        return matchesArtistSet(artist, knownRuCensoredArtists) ||
+        return matchesArtistSet(artist, hardCensoredRuArtists) ||
+            matchesArtistSet(artist, knownRuLatinArtists) ||
             matchesArtistSet(artist, learnedArtists)
     }
 
@@ -1153,7 +1225,7 @@ object LocalCensorshipAdvisor {
     ): Boolean {
         if (artist.isNotBlank()) {
             if (matchesArtistSet(artist, learnedArtists)) return true
-            if (matchesArtistSet(artist, knownRuCensoredArtists)) return true
+            if (matchesArtistSet(artist, hardCensoredRuArtists)) return true
         }
         val normTitle = TrackMatcher.normalize(title)
         return normTitle.contains("uncensored") || normTitle.contains("без цензуры")
