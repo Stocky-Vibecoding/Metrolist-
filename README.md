@@ -61,8 +61,8 @@
 2. Открой **Настройки → Волна и сервисы → Источники и ИИ-движок**.
 3. Подключи нужные сервисы в разделе **Сервисы и ключи**:
    * **Яндекс.Музыка** — OAuth-вход (для 320 kbps нужен активный Плюс);
-   * **ВКонтакте** — встроенный веб-вход (для обхода цензуры и витрины VK);
-   * **Gemini API** — бесплатный ключ из [Google AI Studio](https://aistudio.google.com) для «Моей волны» и ИИ-плейлистов;
+   * **ВКонтакте** — веб-вход (для обхода цензуры и витрины VK);
+   * **Gemini API** — бесплатный ключ из [Google AI Studio](https://aistudio.google.com) для «Моей волны» и ИИ-плейлистов в поиске;
    * **Last.fm** *(опционально)* — скробблинг и граф похожих артистов.
 4. Перейди на вкладку **Волна** и разбуди маскота тапом.
 
@@ -76,10 +76,10 @@
 ```bash
 git clone --recurse-submodules https://github.com/Stocky-Vibecoding/Metrolist-.git
 cd Metrolist-
-./gradlew :androidApp:assembleDebug
+./gradlew :androidApp:assembleCustomRelease
 ```
 
-Готовый APK появится в `androidApp/build/outputs/apk/debug/`.
+Готовый APK появится в `androidApp/build/outputs/apk/customRelease/` (или `./gradlew :androidApp:assembleDebug` для отладочной сборки).
 
 ---
 
