@@ -1509,7 +1509,7 @@ class CustomCatalogProvider(
         private const val FRESH_POOL_TTL_MS = 2L * 60 * 60 * 1_000L
         private const val DAY_MS = 24L * 3600L * 1_000L
         private const val BACKGROUND_SCAN_CAP = 200
-        private const val HOME_CACHE_FILE_NAME = "custom_home_snapshot_v1.json"
+        private const val HOME_CACHE_FILE_NAME = "custom_home_snapshot_v2.json"
 
         private val homeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val fallbackDeezerClient by lazy { DeezerReferenceClient() }
