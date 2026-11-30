@@ -13,6 +13,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,7 +24,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.text.SimpleDateFormat
-import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -37,11 +38,19 @@ data class InstantWaveStarter(
     val isFromSavedWave: Boolean,
 )
 
+data class WaveWarmupProgress(
+    val done: Int,
+    val total: Int,
+    val currentTitle: String = "",
+    val isRunning: Boolean = false,
+)
+
 private data class StructuredTasteProfile(
     val coreRecentTracks: List<String>,
     val topArtists: List<String>,
     val extraContextTracks: List<String>,
     val sessionPositiveTracks: List<String>,
+    val graphNeighborHints: List<String> = emptyList(),
 ) {
     val isNotEmpty: Boolean
         get() =
@@ -71,6 +80,7 @@ class AiWaveEngine(
     private val waveMutex = Mutex()
     private val sessionSkippedUntilMs = ConcurrentHashMap<String, Long>()
     private val sessionSkippedLabels = ConcurrentHashMap<String, String>()
+    private val recentDislikedSongIds = ConcurrentHashMap<String, Long>()
     private val sessionPositiveLabels = ArrayDeque<String>()
     private val sessionLock = Any()
 
@@ -79,6 +89,10 @@ class AiWaveEngine(
 
     @Volatile
     private var lastAutoPivotMs: Long = 0L
+
+    @Volatile
+    var isEarlyBatchPending: Boolean = false
+        private set
 
     private val _isGeneratingWave = MutableStateFlow(false)
     val isGeneratingWave: StateFlow<Boolean> = _isGeneratingWave.asStateFlow()
@@ -157,6 +171,102 @@ class AiWaveEngine(
         limit: Int = 12,
     ): List<SongItem> = buildInstantStarterDetailed(excludeIds = excludeIds, limit = limit).songs
 
+    /**
+     * Подбирает 1–2 мгновенных трека-затравки строго под НОВЫЕ фильтры волны
+     * (кэш 4 ГБ + свежие каталоги/лайки), чтобы при смене направления волны музыка
+     * стартовала сразу, пока Gemini строит основную пачку.
+     */
+    fun buildFilterMatchedStarter(
+        excludeIds: Set<String> = emptySet(),
+        limit: Int = 2,
+    ): List<SongItem> {
+        val cfg = configStore.current
+        if (cfg.waveCharacter == WaveCharacter.DISCOVERY) return emptyList()
+        val hasStrictOldEra = cfg.waveEra in setOf(WaveEra.RETRO, WaveEra.Y2000S, WaveEra.Y90S)
+        if (hasStrictOldEra) return emptyList()
+
+        val targetVibe = currentVibeTag(cfg)
+        val pool = mutableListOf<SongItem>()
+        val seenIds = HashSet<String>(excludeIds)
+
+        fun tryAdd(
+            candidates: List<SongItem>,
+            respectCooldown: Boolean,
+        ) {
+            val clean =
+                filterSongsByFeedback(
+                    candidates,
+                    respectSessionSkips = true,
+                    respectPlayedCooldown = respectCooldown,
+                )
+            for (song in clean) {
+                if (pool.size >= limit) return
+                if (song.id.isBlank() || song.id in seenIds) continue
+                val art = song.artists.joinToString(", ") { it.name }.trim()
+                if (!WaveQualityValidator.matchesLanguageFilter(art, song.title, cfg.waveLanguage)) continue
+                if (WaveQualityValidator.isSkitOrNonTrack(song.title, song.duration)) continue
+                if (seenIds.add(song.id)) {
+                    pool.add(withFallbackCover(song))
+                }
+            }
+        }
+
+        // 1. В режиме «Свежее» берём проверенные новинки из загруженного снимка каталогов
+        if (cfg.waveEra == WaveEra.FRESH) {
+            val snap = CustomCatalogProvider.homeSnapshot.value
+            val freshCatalog =
+                (snap.yandexPremiereTracks + snap.releaseRadar + snap.yandexNewReleases)
+                    .filter { WaveQualityValidator.isRealCatalogTrack(it) }
+                    .shuffled()
+                    .map { it.toSongItem() }
+            tryAdd(freshCatalog, respectCooldown = true)
+            return pool
+        }
+
+        // 2. Если задано конкретное настроение — берём из кэша 4 ГБ треки с совпадающим vibeTag
+        val cached =
+            CustomMediaCacheManager.getOfflineCachedSongs(
+                preferredVibe = targetVibe,
+                preferredArtists = configStore.getLocalTopArtists(15).toSet(),
+                excludeIds = excludeIds,
+                limit = 20,
+            )
+        if (cfg.waveMood == WaveMood.ANY) {
+            tryAdd(cached.shuffled(), respectCooldown = true)
+            if (pool.size < limit) {
+                val snap = CustomCatalogProvider.homeSnapshot.value
+                val catalogSeed =
+                    when (cfg.waveLanguage) {
+                        WaveLanguage.RUSSIAN -> snap.yandexChart + snap.yandexDailyTracks
+                        WaveLanguage.FOREIGN -> snap.deezerChart
+                        else -> snap.yandexDailyTracks + snap.yandexChart + snap.deezerChart
+                    }.filter { WaveQualityValidator.isRealCatalogTrack(it) }
+                        .shuffled()
+                        .map { it.toSongItem() }
+                tryAdd(catalogSeed, respectCooldown = true)
+            }
+            if (pool.size < limit) {
+                val likes =
+                    (SongLikeState.likedSongs.take(40) + cfg.likedTracksBackup.take(40).mapNotNull { it.toStarterSongItem() })
+                        .shuffled()
+                tryAdd(likes, respectCooldown = true)
+            }
+        } else {
+            // При выбранном настроении не подсовываем случайные треки из другой атмосферы — только если уже кэшировали под этот же вайб
+            val exactVibeCached =
+                CustomMediaCacheManager.getOfflineCachedSongs(
+                    preferredVibe = targetVibe,
+                    preferredArtists = emptySet(),
+                    excludeIds = excludeIds,
+                    limit = 8,
+                )
+            if (exactVibeCached.isNotEmpty() && cfg.waveEra == WaveEra.ANY) {
+                tryAdd(exactVibeCached, respectCooldown = true)
+            }
+        }
+        return pool
+    }
+
     fun currentVibeTag(cfg: CustomAppConfig = configStore.current): String =
         listOfNotNull(
             cfg.waveMood.takeIf { it != WaveMood.ANY }?.name,
@@ -164,14 +274,26 @@ class AiWaveEngine(
             cfg.waveEra.takeIf { it != WaveEra.ANY }?.name,
         ).joinToString("_").ifBlank { "DEFAULT" }
 
+    fun isRecentlyDisliked(songId: String): Boolean {
+        if (songId.isBlank()) return false
+        val now = System.currentTimeMillis()
+        val ts = recentDislikedSongIds[songId] ?: return false
+        if (now - ts > DISLIKE_SKIP_DEDUP_WINDOW_MS) {
+            recentDislikedSongIds.remove(songId)
+            return false
+        }
+        return true
+    }
+
     fun recordSessionSkip(
         song: SongItem,
         isQuickSkip: Boolean = true,
+        playedMs: Long = -1L,
     ) {
         val artist = song.artists.joinToString(", ") { it.name }.trim()
         val key = CustomConfigStore.buildTrackKey(artist, song.title)
+        val now = System.currentTimeMillis()
         if (key.isNotBlank()) {
-            val now = System.currentTimeMillis()
             if (sessionSkippedUntilMs.size > 60) {
                 val expired = sessionSkippedUntilMs.filterValues { it <= now }.keys
                 expired.forEach {
@@ -186,18 +308,30 @@ class AiWaveEngine(
                 if (firstKey != null) sessionSkippedLabels.remove(firstKey)
             }
         }
-        if (isQuickSkip) {
+        // Не дублируем быстрый скип, если трек только что дизлайкнули (окно 15с)
+        if (isQuickSkip && !isRecentlyDisliked(song.id)) {
             consecutiveQuickSkips += 1
+            val reaction =
+                if (playedMs in 0L..9_999L) {
+                    TrackReactionType.QUICK_SKIP_INSTANT
+                } else {
+                    TrackReactionType.QUICK_SKIP_EARLY
+                }
+            configStore.recordArtistReaction(artist = artist, reaction = reaction)
         }
     }
 
-    /** Вызывается при дослушивании >75% трека или повторе — работает как скрытый «мини-лайк» текущей сессии. */
+    /** Вызывается при дослушивании >75% трека или частичном (>28с) — градиентная оценка + сигнал сессии. */
     fun recordTrackCompletion(
         song: SongItem,
         completed: Boolean = true,
     ) {
         val artist = song.artists.joinToString(", ") { it.name }.trim()
         configStore.recordTrackPlayed(artist = artist, title = song.title, completed = completed)
+        configStore.recordArtistReaction(
+            artist = artist,
+            reaction = if (completed) TrackReactionType.COMPLETED else TrackReactionType.PARTIAL_LISTEN,
+        )
         if (completed) {
             consecutiveQuickSkips = 0
             val label = if (artist.isNotBlank()) "$artist — ${song.title}" else song.title
@@ -213,6 +347,25 @@ class AiWaveEngine(
         }
     }
 
+    /** Повтор трека или возврат «Назад» — сильный позитивный сигнал (+2.5). */
+    fun recordReplayOrBack(song: SongItem) {
+        val artist = song.artists.joinToString(", ") { it.name }.trim()
+        if (artist.isNotBlank()) {
+            configStore.recordArtistReaction(artist = artist, reaction = TrackReactionType.REPLAY_OR_BACK)
+        }
+        consecutiveQuickSkips = 0
+        val label = if (artist.isNotBlank()) "$artist — ${song.title}" else song.title
+        if (label.isNotBlank()) {
+            synchronized(sessionLock) {
+                sessionPositiveLabels.remove(label)
+                sessionPositiveLabels.addFirst(label)
+                while (sessionPositiveLabels.size > 8) {
+                    sessionPositiveLabels.removeLast()
+                }
+            }
+        }
+    }
+
     fun shouldTriggerAutoPivot(): Boolean {
         if (consecutiveQuickSkips < AUTO_PIVOT_SKIP_THRESHOLD) return false
         val now = System.currentTimeMillis()
@@ -222,18 +375,28 @@ class AiWaveEngine(
     fun markAutoPivotTriggered() {
         consecutiveQuickSkips = 0
         lastAutoPivotMs = System.currentTimeMillis()
+        MascotEventPhrases.emit(MascotEventType.AUTO_PIVOT_SKIPS)
     }
 
     fun recordDislike(song: SongItem) {
+        val now = System.currentTimeMillis()
+        if (song.id.isNotBlank()) {
+            recentDislikedSongIds[song.id] = now
+            if (recentDislikedSongIds.size > 32) {
+                recentDislikedSongIds.entries.removeIf { now - it.value > DISLIKE_SKIP_DEDUP_WINDOW_MS }
+            }
+        }
         val artist = song.artists.joinToString(", ") { it.name }.trim()
         configStore.dislikeTrack(artist = artist, title = song.title)
-        recordSessionSkip(song, isQuickSkip = true)
+        configStore.recordArtistReaction(artist = artist, reaction = TrackReactionType.DISLIKE)
+        recordSessionSkip(song, isQuickSkip = false)
     }
 
     fun recordLike(song: SongItem) {
         val artist = song.artists.joinToString(", ") { it.name }.trim()
         val realThumb = song.thumbnail?.takeUnless { it == CustomMascotAssets.fallbackCoverUri }
         configStore.likeTrack(artist = artist, title = song.title, songId = song.id, thumbnail = realThumb)
+        configStore.recordArtistReaction(artist = artist, reaction = TrackReactionType.LIKE)
         consecutiveQuickSkips = 0
         val key = CustomConfigStore.buildTrackKey(artist, song.title)
         sessionSkippedUntilMs.remove(key)
@@ -408,8 +571,9 @@ class AiWaveEngine(
                                         limit = EARLY_STARTER_COUNT,
                                     ).map(::withFallbackCover)
 
-                                if (earlyPicked.size >= 3) {
+                                if (earlyPicked.size >= 2) {
                                     earlyEmittedSongs = earlyPicked
+                                    isEarlyBatchPending = true
                                     _statusText.value = null
                                     onEarlyBatchReady(earlyPicked)
                                 }
@@ -513,14 +677,19 @@ class AiWaveEngine(
                             if (lastFmSongs.isNotEmpty()) {
                                 lastFmSongs
                             } else {
-                                CustomMediaCacheManager
-                                    .getOfflineCachedSongs(
-                                        preferredVibe = currentVibeTag(cfg),
-                                        preferredArtists = profile.topArtists.toSet(),
-                                        excludeIds = excludeIds,
-                                        limit = targetCount,
-                                    ).let { filterSongsByFeedback(it, respectSessionSkips = true, respectPlayedCooldown = false) }
-                                    .map(::withFallbackCover)
+                                val offlineSongs =
+                                    CustomMediaCacheManager
+                                        .getOfflineCachedSongs(
+                                            preferredVibe = currentVibeTag(cfg),
+                                            preferredArtists = profile.topArtists.toSet(),
+                                            excludeIds = excludeIds,
+                                            limit = targetCount,
+                                        ).let { filterSongsByFeedback(it, respectSessionSkips = true, respectPlayedCooldown = false) }
+                                        .map(::withFallbackCover)
+                                if (offlineSongs.isNotEmpty()) {
+                                    MascotEventPhrases.emit(MascotEventType.OFFLINE_WAVE_FALLBACK)
+                                }
+                                offlineSongs
                             }
                         }
                     }
@@ -561,9 +730,84 @@ class AiWaveEngine(
                 if (!keepErrorStatus) {
                     _statusText.value = null
                 }
+                isEarlyBatchPending = false
                 _isGeneratingWave.value = false
             }
         }
+
+    /**
+     * «Прогреть волну в дорогу»: генерирует 25–30 треков под текущие фильтры
+     * и последовательно скачивает их в 4 ГБ FIFO-кэш с прогрессом и поддержкой отмены.
+     */
+    suspend fun warmWaveForRoad(
+        targetCount: Int = 28,
+        onProgress: (WaveWarmupProgress) -> Unit,
+    ): Result<Int> {
+        val safeTarget = targetCount.coerceIn(15, 30)
+        val cfg = configStore.current
+        val vibeTag = currentVibeTag(cfg)
+        val collected = mutableListOf<SongItem>()
+        val seenIds = HashSet<String>()
+
+        onProgress(WaveWarmupProgress(done = 0, total = safeTarget, currentTitle = "Подбираю треки…", isRunning = true))
+
+        val batches = 2
+        for (b in 0 until batches) {
+            currentCoroutineContext().ensureActive()
+            val need = (safeTarget - collected.size).coerceAtLeast(0)
+            if (need <= 0) break
+            val res =
+                generateWaveSongs(
+                    seedSong = null,
+                    count = minOf(MAX_WAVE_BATCH_SIZE, need),
+                    backgroundLabel = true,
+                    pivotVibe = false,
+                    excludeIds = seenIds,
+                )
+            res.getOrNull().orEmpty().forEach { song ->
+                if (song.id.isNotBlank() && seenIds.add(song.id)) {
+                    collected.add(song)
+                }
+            }
+        }
+
+        if (collected.isEmpty()) {
+            onProgress(WaveWarmupProgress(done = 0, total = safeTarget, isRunning = false))
+            return Result.failure(IllegalStateException("Не удалось подобрать треки для прогрева"))
+        }
+
+        val queue = collected.take(safeTarget)
+        val total = queue.size
+        var cachedCount = 0
+
+        for (song in queue) {
+            currentCoroutineContext().ensureActive()
+            val label =
+                song.artists
+                    .joinToString(", ") { it.name }
+                    .trim()
+                    .let { art -> if (art.isNotBlank()) "$art — ${song.title}" else song.title }
+            onProgress(
+                WaveWarmupProgress(
+                    done = cachedCount,
+                    total = total,
+                    currentTitle = label,
+                    isRunning = true,
+                ),
+            )
+            val ok =
+                withContext(Dispatchers.IO) {
+                    CustomMediaCacheManager.cacheWaveTrackSuspend(song = song, resource = null, vibeTag = vibeTag)
+                }
+            if (ok) cachedCount += 1
+        }
+
+        onProgress(WaveWarmupProgress(done = cachedCount, total = total, currentTitle = "", isRunning = false))
+        if (cachedCount > 0) {
+            MascotEventPhrases.emit(MascotEventType.WAVE_WARMED_OFFLINE)
+        }
+        return Result.success(cachedCount)
+    }
 
     suspend fun generateCustomPlaylist(
         requestText: String,
@@ -994,26 +1238,26 @@ class AiWaveEngine(
         candidates: List<ResolvedWaveCandidate>,
         strictEra: WaveEra,
     ): List<ResolvedWaveCandidate> {
-        if (strictEra != WaveEra.FRESH && strictEra != WaveEra.MODERN) {
+        if (strictEra == WaveEra.ANY) {
             return candidates
         }
+        // Для FRESH / MODERN / RETRO / Y2000S / Y90S никогда не возвращаем knownStale
         val nonStale = candidates.filterNot { it.knownStale }
         val verified = nonStale.filter { it.verifiedFresh }
         val unknown = nonStale.filterNot { it.verifiedFresh }
-        // В «Свежем» если есть достаточно проверенных новинок — держим их, при нехватке мягко добираем без даты
-        val combined =
-            if (strictEra == WaveEra.FRESH && verified.size >= 6) {
-                verified
-            } else {
-                verified + unknown
-            }
-        return if (combined.isNotEmpty()) combined else candidates
+        return if (strictEra == WaveEra.FRESH && verified.size >= 6) {
+            verified
+        } else {
+            verified + unknown
+        }
     }
 
     /**
      * Разнообразит очередь с учётом:
+     * - Пост-валидации языка (RUSSIAN / FOREIGN / INSTRUMENTAL);
+     * - Исключения частых/ядровых артистов при WaveCharacter.DISCOVERY;
      * - Баланса ~50/50 РУ / зарубежка при `WaveLanguage.ANY`;
-     * - Квот свежести (25% РУ до 2 лет + 25% зарубежка до 2 лет при `WaveEra.ANY`, 100% до 1 года при `FRESH`, до 5 лет при `MODERN`);
+     * - Квот свежести (25% РУ до 2 лет + 25% зарубежка до 2 лет при `WaveEra.ANY`, 100% до 1 года при `FRESH`, до 5 лет при `MODERN`, 90-е/2000-е/Ретро);
      * - Ограничения на повторы одного артиста подряд и максимум 2 трека артиста в окне из 8.
      */
     private fun diversifyWaveCandidates(
@@ -1022,13 +1266,40 @@ class AiWaveEngine(
         strictEra: WaveEra,
         previousArtistKey: String? = null,
     ): List<SongItem> {
-        val eraFiltered = filterByEraFreshness(candidates, strictEra)
+        val langFiltered =
+            candidates
+                .filter { cand ->
+                    val art = cand.song.artists.joinToString(", ") { it.name }.trim()
+                    WaveQualityValidator.matchesLanguageFilter(art, cand.song.title, cfg.waveLanguage)
+                }.ifEmpty { candidates }
+
+        val eraFiltered = filterByEraFreshness(langFiltered, strictEra)
+        if (eraFiltered.isEmpty()) return emptyList()
         if (eraFiltered.size <= 2) return eraFiltered.map { it.song }
 
         val likedIds = SongLikeState.likedSongIds
         val likedKeys =
             cfg.likedTracksBackup
                 .mapTo(HashSet()) { CustomConfigStore.buildTrackKey(it.artist, it.title) }
+
+        val coreKnownArtistKeys: Set<String> =
+            if (cfg.waveCharacter == WaveCharacter.DISCOVERY) {
+                buildSet {
+                    cfg.localArtistStats.entries
+                        .filter { it.value.plays >= 2 || it.value.likes >= 1 || it.value.completes >= 1 }
+                        .forEach { add(it.key) }
+                    val extCounts = HashMap<String, Int>()
+                    (cfg.likedTracksBackup + cfg.externalTasteProfile).forEach { item ->
+                        CustomConfigStore.splitArtistNames(item.artist).forEach { single ->
+                            val k = CustomConfigStore.buildArtistKey(single)
+                            if (k.isNotBlank()) extCounts[k] = (extCounts[k] ?: 0) + 1
+                        }
+                    }
+                    extCounts.filterValues { it >= 2 }.keys.forEach(::add)
+                }
+            } else {
+                emptySet()
+            }
 
         val maxFamiliar =
             when (cfg.waveCharacter) {
@@ -1041,6 +1312,11 @@ class AiWaveEngine(
         val usable =
             eraFiltered.filter { cand ->
                 val art = cand.song.artists.joinToString(", ") { it.name }.trim()
+                if (cfg.waveCharacter == WaveCharacter.DISCOVERY &&
+                    WaveQualityValidator.isCoreKnownArtist(art, coreKnownArtistKeys)
+                ) {
+                    return@filter false
+                }
                 val tKey = CustomConfigStore.buildTrackKey(art, cand.song.title)
                 val isLiked = cand.song.id in likedIds || (tKey.isNotBlank() && tKey in likedKeys)
                 if (!isLiked) {
@@ -1242,10 +1518,25 @@ class AiWaveEngine(
                 appendLine("ВАЖНЫЙ ПОВОРОТ НАСТРОЕНИЯ: пользователь только что пропустил несколько треков подряд. Смени темп, энергетику и поджанр на ДРУГОЙ срез вкуса пользователя из его профиля (сохраняя заданные фильтры языка/настроения/эпохи).")
             }
 
-            if (profile.sessionPositiveTracks.isNotEmpty() && !pivotVibe) {
-                appendLine()
-                appendLine("ПРЯМО СЕЙЧАС В ЭТОЙ СЕССИИ ПОЛЬЗОВАТЕЛЮ ЗАШЛИ (держи похожий вайб, плотность баса и подачу): ${profile.sessionPositiveTracks.joinToString("; ")}.")
+            if (seedSong == null && cfg.waveMood == WaveMood.ANY) {
+                appendLine("Контекст времени суток: ${WaveTasteModel.timeOfDayVibeHint()}.")
             }
+
+            val recentSkipsForDrift =
+                sessionSkippedUntilMs
+                    .filterValues { it > nowMs }
+                    .keys
+                    .mapNotNull { sessionSkippedLabels[it] }
+                    .take(4)
+            WaveTasteModel
+                .buildSessionDriftHint(
+                    recentPositives = profile.sessionPositiveTracks,
+                    recentQuickSkips = recentSkipsForDrift,
+                    pivotVibe = pivotVibe,
+                )?.let { driftHint ->
+                    appendLine()
+                    appendLine("SESSION DRIFT (микро-вайб текущей сессии): $driftHint.")
+                }
 
             if (profile.isNotEmpty) {
                 appendLine()
@@ -1255,6 +1546,9 @@ class AiWaveEngine(
                 }
                 if (profile.topArtists.isNotEmpty()) {
                     appendLine("• Ядро любимых артистов: ${profile.topArtists.joinToString(", ")}.")
+                }
+                if (profile.graphNeighborHints.isNotEmpty()) {
+                    appendLine("• Соседи по графу сцены (Last.fm similar / фиты — используй для ~60% слотов): ${profile.graphNeighborHints.joinToString(", ")}.")
                 }
                 if (profile.extraContextTracks.isNotEmpty()) {
                     appendLine("• Дополнительный контекст вкуса: ${profile.extraContextTracks.joinToString("; ")}.")
@@ -1268,17 +1562,7 @@ class AiWaveEngine(
             }
 
             appendLine()
-            when (cfg.waveCharacter) {
-                WaveCharacter.FAVORITE -> {
-                    appendLine("Баланс: около 45% сильных треков (включая редкие/альбомные) от артистов из ядра и близкой сцены + 55% новых треков того же звучания.")
-                }
-                WaveCharacter.DISCOVERY -> {
-                    appendLine("ВАЖНО: 100% треков должны быть новыми открытиями из той же музыкальной сцены и поджанра. НЕ бери треки и главных артистов из ядра.")
-                }
-                else -> {
-                    appendLine("ВАЖНО: минимум 75% подборки должны составлять НОВЫЕ треки и артисты из ТОЙ ЖЕ сцены, поджанра и уровня продакшена. НЕ копируй треки из списка профиля.")
-                }
-            }
+            appendLine(WaveTasteModel.buildDiscoveryLadderDirective(cfg.waveCharacter))
 
             if (seedSong == null) {
                 when (cfg.waveEra) {
@@ -1414,7 +1698,7 @@ class AiWaveEngine(
             cfg.localArtistStats.forEach { (norm, stat) ->
                 val rep = cfg.artistReputation[norm]
                 if (rep?.isAutoMuted == true || rep?.isLowWeight == true) return@forEach
-                artistScores[norm] = (artistScores[norm] ?: 0.0) + stat.rankScore(now)
+                artistScores[norm] = (artistScores[norm] ?: 0.0) + WaveTasteModel.computeArtistScore(stat, rep, now)
                 artistDisplayNames.putIfAbsent(norm, stat.displayName)
             }
 
@@ -1501,11 +1785,56 @@ class AiWaveEngine(
 
             val sessionPositives = synchronized(sessionLock) { sessionPositiveLabels.take(5) }
 
+            // «Лестница открытий»: собираем соседей по графу из Last.fm similar + фитов дослушанных треков
+            val graphNeighbors = LinkedHashSet<String>()
+            val coreNormSet = topArtists.mapTo(HashSet()) { CustomConfigStore.buildArtistKey(it) }
+            sessionPositives.forEach { label ->
+                val rawArtistPart = label.substringBefore(" — ", "").trim()
+                val split = CustomConfigStore.splitArtistNames(rawArtistPart)
+                if (split.size > 1) {
+                    split.drop(1).forEach { featArtist ->
+                        val k = CustomConfigStore.buildArtistKey(featArtist)
+                        if (k.isNotBlank() && k !in coreNormSet && !configStore.isArtistAutoMuted(featArtist)) {
+                            graphNeighbors.add(featArtist)
+                        }
+                    }
+                }
+            }
+            val lastFmKey = cfg.lastFmApiKey.trim()
+            if (lastFmKey.isNotBlank()) {
+                val seedForGraph =
+                    (
+                        sessionPositives.mapNotNull { it.substringBefore(" — ", "").trim().takeIf(String::isNotBlank) } +
+                            topArtists.shuffled().take(3)
+                    ).distinct().take(3)
+                try {
+                    withTimeoutOrNull(1_800L) {
+                        coroutineScope {
+                            seedForGraph
+                                .map { anchor ->
+                                    async(Dispatchers.IO) { fetchLastFmSimilarArtists(lastFmKey, anchor, limit = 5) }
+                                }.awaitAll()
+                                .flatten()
+                                .forEach { sim ->
+                                    val k = CustomConfigStore.buildArtistKey(sim)
+                                    if (k.isNotBlank() && k !in coreNormSet && !configStore.isArtistAutoMuted(sim)) {
+                                        graphNeighbors.add(sim)
+                                    }
+                                }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                }
+            }
+
             StructuredTasteProfile(
                 coreRecentTracks = coreRecent.take(14),
                 topArtists = topArtists,
                 extraContextTracks = extraContextPool,
                 sessionPositiveTracks = sessionPositives,
+                graphNeighborHints = graphNeighbors.take(12),
             )
         }
 
@@ -1599,7 +1928,7 @@ class AiWaveEngine(
                     )
 
             val needFreshnessCheck =
-                strictEra == WaveEra.FRESH || strictEra == WaveEra.MODERN || item.isFreshSlot
+                strictEra != WaveEra.ANY || item.isFreshSlot
 
             // Запускаем Deezer и первичный источник ОДНОВРЕМЕННО
             val deezerTask =
@@ -1615,8 +1944,9 @@ class AiWaveEngine(
 
             val primarySource =
                 when {
+                    isRu && isCensored && cfg.vkToken.isNotBlank() && vk != null -> "vk"
+                    isRu && cfg.yandexToken.isNotBlank() && yandex != null -> "yandex"
                     !isRu -> "ytm"
-                    isCensored && cfg.vkToken.isNotBlank() && vk != null -> "vk"
                     cfg.yandexToken.isNotBlank() && yandex != null -> "yandex"
                     cfg.vkToken.isNotBlank() && vk != null -> "vk"
                     else -> "ytm"
@@ -1671,26 +2001,28 @@ class AiWaveEngine(
                 "ytm" -> prefetchedYtm = primaryRaw as? SongItem
             }
 
-            val effectiveRuCensored =
-                isCensored || (isRu && cfg.preferVkForExplicit && deezerTrack?.isExplicit == true)
-            val targetDur = deezerTrack?.durationSec
+            val targetDur = deezerTrack?.durationSec ?: prefetchedYandex?.durationSec
             val hdCover = deezerTrack?.coverUrl
 
             // Сохраняем метаданные Яндекса (год/дату) до возможного отклонения по цензуре
             val initialYandexRelease = prefetchedYandex?.let { it.releaseYear to it.releaseDateMs }
 
-            // Перекрёстная проверка антицензуры для уже найденного Яндекса против Deezer
+            // Перекрёстная проверка антицензуры для уже найденного Яндекса против Deezer:
+            // уводим в VK ТОЛЬКО при реальной цензуре (иноагент/ЧС, обрезка >=4с или пропавший Explicit)
+            var detectedCutOrLostExplicit = false
             val ymCheck = prefetchedYandex
             if (ymCheck != null && isRu && cfg.preferVkForExplicit && cfg.vkToken.isNotBlank()) {
                 val cutOnYandex =
-                    targetDur != null &&
+                    deezerTrack?.durationSec != null &&
                         ymCheck.durationSec != null &&
-                        (targetDur - ymCheck.durationSec) >= 4L
+                        (deezerTrack.durationSec - ymCheck.durationSec) >= 4L
                 val lostExplicit = deezerTrack?.isExplicit == true && !ymCheck.isExplicit
-                if (effectiveRuCensored || cutOnYandex || lostExplicit) {
+                if (isCensored || cutOnYandex || lostExplicit) {
+                    detectedCutOrLostExplicit = true
                     prefetchedYandex = null
                 }
             }
+            val effectiveRuCensored = isCensored || detectedCutOrLostExplicit
             // Проверка длительности для предзагруженного YTM против эталона Deezer
             val ytmCheck = prefetchedYtm
             if (ytmCheck != null && targetDur != null && ytmCheck.duration != null &&
@@ -1701,9 +2033,9 @@ class AiWaveEngine(
 
             val cascade: List<String> =
                 when {
-                    !isRu -> listOf("ytm", "deezer", "vk", "yandex")
-                    effectiveRuCensored -> listOf("vk", "yandex", "deezer", "ytm")
-                    else -> listOf("yandex", "vk", "deezer", "ytm")
+                    isRu && effectiveRuCensored -> listOf("vk", "yandex", "deezer", "ytm")
+                    isRu -> listOf("yandex", "vk", "deezer", "ytm")
+                    else -> listOf("ytm", "deezer", "vk", "yandex")
                 }
 
             var resolvedSong: SongItem? = null
@@ -1848,15 +2180,16 @@ class AiWaveEngine(
                 }
             }
 
-            val (verifiedFresh, knownStale) =
+            val eraCheck =
                 if (years.isNotEmpty() || datesMs.isNotEmpty()) {
-                    evaluateReleaseFreshness(
+                    WaveQualityValidator.evaluateEra(
                         earliestDateMs = datesMs.minOrNull(),
                         earliestYear = years.minOrNull(),
+                        era = strictEra,
                         maxAgeDays = maxAgeDays,
                     )
                 } else {
-                    false to false
+                    EraCheckResult(verifiedMatch = false, knownMismatch = false)
                 }
 
             val bestCover = hdCover ?: finalSong.thumbnail?.takeUnless { it == CustomMascotAssets.fallbackCoverUri }
@@ -1877,53 +2210,10 @@ class AiWaveEngine(
                 song = decoratedSong,
                 isRu = isRu,
                 isFreshSlot = item.isFreshSlot,
-                verifiedFresh = verifiedFresh,
-                knownStale = knownStale,
+                verifiedFresh = eraCheck.verifiedMatch,
+                knownStale = eraCheck.knownMismatch,
             )
         }
-
-    /**
-     * Возвращает `(verifiedFresh, knownStale)` по самым ранним известным дате и году выхода.
-     * Если один из источников знает, что оригинальный год релиза строго старше порога — трек считается старым,
-     * даже если в другом источнике он попал в свежий сборник.
-     */
-    private fun evaluateReleaseFreshness(
-        earliestDateMs: Long?,
-        earliestYear: Int?,
-        maxAgeDays: Int,
-    ): Pair<Boolean, Boolean> {
-        val nowMs = System.currentTimeMillis()
-        val cutoffMs = nowMs - maxAgeDays.toLong() * DAY_MS
-        val cutoffCal = Calendar.getInstance().apply { timeInMillis = cutoffMs }
-        val cutoffYear = cutoffCal.get(Calendar.YEAR)
-
-        if (earliestYear != null && earliestYear < cutoffYear) {
-            return false to true
-        }
-
-        if (earliestDateMs != null && earliestDateMs > 0L) {
-            return if (earliestDateMs >= cutoffMs) {
-                true to false
-            } else {
-                false to true
-            }
-        }
-
-        if (earliestYear != null && earliestYear in 1900..2100) {
-            val cal = Calendar.getInstance()
-            val currentYear = cal.get(Calendar.YEAR)
-            val currentMonth = cal.get(Calendar.MONTH) + 1
-
-            return when {
-                earliestYear >= currentYear -> true to false
-                earliestYear > cutoffYear -> true to false
-                // Пограничный год без месяца: для строгого «Свежего (1 год)» в конце года режем прошлый год
-                maxAgeDays <= FRESH_MAX_AGE_DAYS && currentMonth >= 10 -> false to true
-                else -> true to false
-            }
-        }
-        return false to false
-    }
 
     private suspend fun searchYouTubeStrict(
         suggestion: AiTrackSuggestion,
@@ -1954,16 +2244,17 @@ class AiWaveEngine(
         val playable = candidates.filter { !it.isUnavailable && it.id.isNotBlank() }
         if (playable.isEmpty()) return null
         val targetLower = "${suggestion.artist} ${suggestion.title}".lowercase()
+        val allowInstrumental = configStore.current.waveLanguage == WaveLanguage.INSTRUMENTAL
 
         return playable
             .mapNotNull { song ->
                 val art = song.artists.joinToString(", ") { it.name }
                 val candLower = "$art ${song.title}".lowercase()
-                if (hasUnwantedVersionTag(candLower, targetLower)) {
+                val durationSec = song.duration?.toLong()
+                if (WaveQualityValidator.isSkitOrNonTrack(song.title, durationSec)) {
                     return@mapNotNull null
                 }
-                val durationSec = song.duration?.toLong()
-                if (durationSec != null && durationSec in 1L..45L) {
+                if (WaveQualityValidator.hasUnwantedVersionTag(candLower, targetLower, allowInstrumental = allowInstrumental)) {
                     return@mapNotNull null
                 }
                 if (targetDurationSec != null && durationSec != null &&
@@ -1986,62 +2277,23 @@ class AiWaveEngine(
             ?.first
     }
 
-    private fun hasUnwantedVersionTag(
-        candLower: String,
-        targetLower: String,
-    ): Boolean {
-        if (UNWANTED_SUBSTRINGS.any { badTag -> candLower.contains(badTag) && !targetLower.contains(badTag) }) {
-            return true
-        }
-        return UNWANTED_WORD_REGEXES.any { (_, regex) ->
-            regex.containsMatchIn(candLower) && !regex.containsMatchIn(targetLower)
-        }
-    }
-
     companion object {
         private const val TAG = "AiWaveEngine"
         const val DEFAULT_WAVE_BATCH_SIZE = 14
         private const val MIN_WAVE_BATCH_SIZE = 12
         private const val MAX_WAVE_BATCH_SIZE = 18
         private const val RESOLVE_CONCURRENCY = 8
-        private const val EARLY_BATCH_TRIGGER_MIN = 8
-        private const val EARLY_BATCH_CANDIDATES = 8
-        private const val EARLY_STARTER_COUNT = 4
+        private const val EARLY_BATCH_TRIGGER_MIN = 4
+        private const val EARLY_BATCH_CANDIDATES = 5
+        private const val EARLY_STARTER_COUNT = 2
         private const val FRESH_MAX_AGE_DAYS = 366 // до 1 года (фильтр «Свежее»)
         private const val ANY_FRESH_QUOTA_MAX_AGE_DAYS = 731 // до 2 лет (квота 25/25 в «Любой»)
         private const val MODERN_MAX_AGE_DAYS = 1_826 // до 5 лет (фильтр «Современное»)
         private const val DAY_MS = 24L * 3600L * 1_000L
         private const val SESSION_SKIP_COOLDOWN_MS = 210 * 60 * 1_000L // 3.5 часа
+        private const val DISLIKE_SKIP_DEDUP_WINDOW_MS = 15_000L
         private const val AUTO_PIVOT_SKIP_THRESHOLD = 3
         private const val AUTO_PIVOT_COOLDOWN_MS = 75_000L
-
-        private val UNWANTED_SUBSTRINGS =
-            listOf(
-                "slowed",
-                "sped up",
-                "spedup",
-                "speed up",
-                "nightcore",
-                "reverb",
-                "8d audio",
-                "karaoke",
-                "караоке",
-                "instrumental",
-                "clean version",
-                "radio edit",
-                "censored",
-                "цензур",
-                "live at",
-                "acoustic",
-                "bass boosted",
-                "snippet",
-                "сниппет",
-            )
-
-        private val UNWANTED_WORD_REGEXES =
-            listOf("cover", "кавер", "минус", "minus").map { word ->
-                word to Regex("(?<![a-zа-яё0-9])${Regex.escape(word)}(?![a-zа-яё0-9])")
-            }
 
         @Volatile
         var sharedInstance: AiWaveEngine? = null

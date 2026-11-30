@@ -1002,12 +1002,23 @@ class MusicService :
         }
     }
 
+    internal fun markTrackFinalizedForDislike(songId: String) {
+        if (trackedSong?.id == songId) {
+            trackedFinalized = true
+        }
+    }
+
+    internal fun replaceUpcomingWaveQueue(songs: List<SongItem>) {
+        queueCoordinator.replaceUpcomingWaveQueue(songs)
+    }
+
     private fun finalizePreviousTrackedPlayback() {
         val prevSong = trackedSong ?: return
         if (trackedInstanceId <= 0L || trackedCompletedRecorded || trackedFinalized) return
         trackedFinalized = true
 
         val engine = AiWaveEngine.sharedInstance ?: return
+        if (engine.isRecentlyDisliked(prevSong.id)) return
         val playedMs = trackedAccumulatedPlayedMs
         when {
             playedMs >= QUICK_SKIP_THRESHOLD_MS -> {
@@ -1016,7 +1027,7 @@ class MusicService :
             }
             trackedStartPositionMs < QUICK_SKIP_THRESHOLD_MS && playedMs >= QUICK_SKIP_MIN_PLAYED_MS -> {
                 // Быстрый скип (<28с) — фиксируем сигнал и проверяем авторазворот волны (3 подряд)
-                engine.recordSessionSkip(prevSong, isQuickSkip = true)
+                engine.recordSessionSkip(prevSong, isQuickSkip = true, playedMs = playedMs)
                 if (queueCoordinator.isMyWaveQueue()) {
                     queueCoordinator.triggerAutoPivotInBackground()
                 }
@@ -2564,9 +2575,7 @@ class MusicService :
 
     private fun dislikeCurrentSong() {
         val song = player.currentSong.value ?: return
-        if (trackedSong?.id == song.id) {
-            trackedFinalized = true
-        }
+        markTrackFinalizedForDislike(song.id)
         AiWaveEngine.sharedInstance?.recordDislike(song)
         if (SongLikeState.isLiked(song.id)) {
             SongLikeState.toggleLike(song)
@@ -2574,9 +2583,6 @@ class MusicService :
             customConfigStore.removeLikedTrackBackup(song.id, artist, song.title)
         }
         serviceScope.launch(Dispatchers.IO) { CustomMediaCacheManager.invalidateTrack(song.id) }
-        if (queueCoordinator.isMyWaveQueue()) {
-            queueCoordinator.triggerAutoPivotInBackground()
-        }
         skipOrAdvanceAfterDislike()
         updateWidgetsNow()
     }
@@ -3463,9 +3469,6 @@ class MusicService :
                     customConfigStore.removeLikedTrackBackup(song.id, artist, song.title)
                 }
                 serviceScope.launch(Dispatchers.IO) { CustomMediaCacheManager.invalidateTrack(song.id) }
-                if (queueCoordinator.isMyWaveQueue()) {
-                    queueCoordinator.triggerAutoPivotInBackground()
-                }
                 if (song.id == player.currentSong.value?.id) {
                     skipOrAdvanceAfterDislike()
                 }

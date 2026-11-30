@@ -110,18 +110,10 @@ data class LocalArtistStat(
     val completes: Int = 0,
     val likes: Int = 0,
     val lastPlayedMs: Long = 0L,
+    val gradientScore: Double = 0.0,
 ) {
-    fun rankScore(nowMs: Long = System.currentTimeMillis()): Double {
-        val recencyDays = ((nowMs - lastPlayedMs).coerceAtLeast(0L)).toDouble() / (24.0 * 3600.0 * 1000.0)
-        val recencyBoost =
-            when {
-                lastPlayedMs <= 0L -> 0.0
-                recencyDays <= 7.0 -> 8.0
-                recencyDays <= 30.0 -> 4.0
-                else -> 1.0
-            }
-        return plays * 1.0 + completes * 2.5 + likes * 4.0 + recencyBoost
-    }
+    fun rankScore(nowMs: Long = System.currentTimeMillis()): Double =
+        WaveTasteModel.computeArtistScore(this, null, nowMs)
 }
 
 enum class WaveCharacter(
@@ -195,6 +187,8 @@ data class CustomAppConfig(
     val useWaveAsHome: Boolean = true,
     val mascotEnabled: Boolean = true,
     val mascotFolderUri: String = "",
+    val waveCrossfadeEnabled: Boolean = true,
+    val waveCrossfadeDurationSec: Int = 3,
     val neonColorMode: NeonColorMode = NeonColorMode.AUTO,
     val waveCharacter: WaveCharacter = WaveCharacter.DEFAULT,
     val waveEra: WaveEra = WaveEra.ANY,
@@ -251,8 +245,10 @@ class CustomConfigStore(
         get() = _config.value
 
     init {
+        sharedInstance = this
         CustomMascotAssets.init(appContext)
         CustomMediaCacheManager.init(appContext)
+        GeminiUsageTracker.init(appContext)
         CustomCatalogProvider.bindHomeShelvesBridge(this)
         syncLocalProfileBridge(_config.value)
         syncLearnedCensorship(_config.value)
@@ -476,6 +472,33 @@ class CustomConfigStore(
         }
     }
 
+    fun recordArtistReaction(
+        artist: String,
+        reaction: TrackReactionType,
+    ) {
+        val names = splitArtistNames(artist)
+        if (names.isEmpty()) return
+        val now = System.currentTimeMillis()
+        update { cfg ->
+            val nextStats = cfg.localArtistStats.toMutableMap()
+            names.forEach { singleName ->
+                val norm = buildArtistKey(singleName)
+                if (norm.isNotBlank()) {
+                    val prev = nextStats[norm] ?: LocalArtistStat(displayName = singleName)
+                    val nextGradient = (prev.gradientScore + reaction.weight).coerceIn(-25.0, 120.0)
+                    val nextLastPlayed = if (reaction.weight > 0.0) maxOf(prev.lastPlayedMs, now) else prev.lastPlayedMs
+                    nextStats[norm] =
+                        prev.copy(
+                            displayName = prev.displayName.ifBlank { singleName },
+                            lastPlayedMs = nextLastPlayed,
+                            gradientScore = nextGradient,
+                        )
+                }
+            }
+            cfg.copy(localArtistStats = trimArtistStats(nextStats))
+        }
+    }
+
     fun isTrackInRecentCooldown(
         artist: String,
         title: String,
@@ -493,8 +516,9 @@ class CustomConfigStore(
         val combined = LinkedHashMap<String, Pair<String, Double>>()
 
         cfg.localArtistStats.forEach { (norm, stat) ->
-            if (cfg.artistReputation[norm]?.isAutoMuted == true) return@forEach
-            val score = stat.rankScore(now)
+            val rep = cfg.artistReputation[norm]
+            if (rep?.isAutoMuted == true) return@forEach
+            val score = WaveTasteModel.computeArtistScore(stat, rep, now)
             if (score > 0.0) {
                 combined[norm] = stat.displayName.ifBlank { norm } to score
             }
@@ -693,11 +717,23 @@ class CustomConfigStore(
 
     /** Собирается строго на лету по нажатию «Экспорт», лишних файлов в памяти не держит. */
     fun exportToJson(extraLikedIds: Set<String> = emptySet()): String =
-        toJson(_config.value, extraLikedIds).toString(2)
+        toJson(_config.value, extraLikedIds, includeCensorshipCache = true).toString(2)
 
     fun importFromJson(rawJson: String): Result<CustomAppConfig> =
         runCatching {
-            val parsed = fromJson(JSONObject(rawJson.trim()))
+            val root = JSONObject(rawJson.trim())
+            val parsed = fromJson(root)
+            root.optJSONObject("censorshipCache")?.let { censObj ->
+                val editor = censorshipPrefs.edit()
+                val keys = censObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    if (k.isNotBlank()) {
+                        editor.putBoolean(k, censObj.optBoolean(k, false))
+                    }
+                }
+                editor.apply()
+            }
             val yandexTokenChanged: Boolean
             val vkTokenChanged: Boolean
             synchronized(stateLock) {
@@ -773,9 +809,10 @@ class CustomConfigStore(
     private fun toJson(
         cfg: CustomAppConfig,
         extraLikedIds: Set<String> = emptySet(),
+        includeCensorshipCache: Boolean = false,
     ): JSONObject =
         JSONObject().apply {
-            put("schemaVersion", 7)
+            put("schemaVersion", 8)
             put("localAccountName", cfg.localAccountName)
             put("useLocalAccountOnly", cfg.useLocalAccountOnly)
             put("hybridResolverEnabled", cfg.hybridResolverEnabled)
@@ -793,6 +830,8 @@ class CustomConfigStore(
             put("useWaveAsHome", cfg.useWaveAsHome)
             put("mascotEnabled", cfg.mascotEnabled)
             put("mascotFolderUri", cfg.mascotFolderUri)
+            put("waveCrossfadeEnabled", cfg.waveCrossfadeEnabled)
+            put("waveCrossfadeDurationSec", cfg.waveCrossfadeDurationSec)
             put("neonColorMode", cfg.neonColorMode.name)
             put("waveCharacter", cfg.waveCharacter.name)
             put("waveEra", cfg.waveEra.name)
@@ -879,7 +918,8 @@ class CustomConfigStore(
                         .put("p", stat.plays)
                         .put("c", stat.completes)
                         .put("l", stat.likes)
-                        .put("t", stat.lastPlayedMs),
+                        .put("t", stat.lastPlayedMs)
+                        .put("g", stat.gradientScore),
                 )
             }
             put("localArtistStats", artistStatsObj)
@@ -895,6 +935,16 @@ class CustomConfigStore(
             val learnedCensObj = JSONObject()
             cfg.learnedCensoredArtists.forEach { (k, cnt) -> learnedCensObj.put(k, cnt) }
             put("learnedCensoredArtists", learnedCensObj)
+
+            if (includeCensorshipCache) {
+                val censCacheObj = JSONObject()
+                censorshipPrefs.all.forEach { (k, v) ->
+                    if (k.isNotBlank() && v is Boolean) {
+                        censCacheObj.put(k, v)
+                    }
+                }
+                put("censorshipCache", censCacheObj)
+            }
         }
 
     private fun fromJson(obj: JSONObject): CustomAppConfig {
@@ -952,6 +1002,7 @@ class CustomConfigStore(
                             completes = item.optInt("c", 0).coerceAtLeast(0),
                             likes = item.optInt("l", 0).coerceAtLeast(0),
                             lastPlayedMs = item.optLong("t", 0L).coerceAtLeast(0L),
+                            gradientScore = item.optDouble("g", 0.0).takeIf { !it.isNaN() }?.coerceIn(-25.0, 120.0) ?: 0.0,
                         ),
                     )
                 }
@@ -1029,6 +1080,8 @@ class CustomConfigStore(
             useWaveAsHome = obj.optBoolean("useWaveAsHome", defaults.useWaveAsHome),
             mascotEnabled = obj.optBoolean("mascotEnabled", defaults.mascotEnabled),
             mascotFolderUri = obj.optString("mascotFolderUri", defaults.mascotFolderUri),
+            waveCrossfadeEnabled = obj.optBoolean("waveCrossfadeEnabled", defaults.waveCrossfadeEnabled),
+            waveCrossfadeDurationSec = obj.optInt("waveCrossfadeDurationSec", defaults.waveCrossfadeDurationSec).coerceIn(2, 4),
             neonColorMode = enumByName(obj.optString("neonColorMode"), defaults.neonColorMode),
             waveCharacter = enumByName(obj.optString("waveCharacter"), defaults.waveCharacter),
             waveEra = enumByName(obj.optString("waveEra"), defaults.waveEra),
@@ -1054,6 +1107,10 @@ class CustomConfigStore(
     ): T = enumValues<T>().firstOrNull { it.name == name } ?: fallback
 
     companion object {
+        @Volatile
+        var sharedInstance: CustomConfigStore? = null
+            private set
+
         private const val PREFS_NAME = "stocky_custom_engine_prefs"
         private const val CENSORSHIP_PREFS_NAME = "stocky_censorship_cache_prefs"
         private const val KEY_CONFIG_JSON = "custom_config_v2"

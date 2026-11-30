@@ -567,7 +567,7 @@ class PlayerConnection(
                 forceStartPlaying = true,
             )
         } else {
-            player.replaceUpcomingQueue(upcoming)
+            musicService?.replaceUpcomingWaveQueue(upcoming)
         }
     }
 
@@ -709,7 +709,7 @@ class PlayerConnection(
                 val activeSong = _currentSong.value
                 val activeRes = _currentPlaybackResource.value
                 if (activeSong != null && activeRes != null && activeRes.videoId == activeSong.id) {
-                    triggerNextTrackPreResolve(debounceMs = 700L)
+                    triggerNextTrackPreResolve(debounceMs = 1_500L)
                 }
             }
         }
@@ -753,19 +753,8 @@ class PlayerConnection(
                 updateProgress()
                 val activeSong = player.currentSong.value
                 if (res != null && activeSong != null && res.videoId == activeSong.id) {
-                    if (HybridStreamResolver.isCachingEnabled()) {
-                        if (SongLikeState.isLiked(activeSong.id)) {
-                            CustomMediaCacheManager.downloadLikedTrack(activeSong, res)
-                        } else if (_queueTitle.value?.startsWith("Моя волна") == true) {
-                            CustomMediaCacheManager.cacheWaveTrack(
-                                song = activeSong,
-                                resource = res,
-                                vibeTag = AiWaveEngine.sharedInstance?.currentVibeTag(),
-                            )
-                        }
-                    }
-                    // Сразу после старта текущего трека тихо предзагружаем следующий, чтобы ручной скип был мгновенным
-                    triggerNextTrackPreResolve(debounceMs = 700L)
+                    // Кэширование текущего трека ведёт MusicService (с задержкой 2.5с); здесь только пре-резолв следующего
+                    triggerNextTrackPreResolve(debounceMs = 1_500L)
                 }
             }
         }
@@ -797,7 +786,7 @@ class PlayerConnection(
         }
     }
 
-    private fun triggerNextTrackPreResolve(debounceMs: Long = 700L) {
+    private fun triggerNextTrackPreResolve(debounceMs: Long = 1_500L) {
         val snap = _queueSnapshot.value
         val nextSong = snap.displayedItems.getOrNull(snap.currentIndex + 1) ?: return
         if (nextSong.id.isBlank()) return
@@ -810,10 +799,10 @@ class PlayerConnection(
             scope.launch(Dispatchers.IO) {
                 try {
                     if (debounceMs > 0L) delay(debounceMs)
-                    HybridStreamResolver.preResolve(nextSong)
+                    val preResolvedRes = HybridStreamResolver.preResolve(nextSong)
                     preResolvedVideoId = nextSong.id
-                    if (isWave && HybridStreamResolver.isCachingEnabled()) {
-                        CustomMediaCacheManager.cacheWaveTrack(nextSong, null, vibeTag = vibeTag)
+                    if (isWave && HybridStreamResolver.isCachingEnabled() && preResolvedRes != null) {
+                        CustomMediaCacheManager.cacheWaveTrack(nextSong, preResolvedRes, vibeTag = vibeTag)
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -1313,6 +1302,19 @@ class PlayerConnection(
     private fun skipToPreviousInternal(local: Boolean = false) {
         if (deferUntilConnected { skipToPreviousInternal(local) }) return
         val player = musicService?.player ?: return
+        if (local && _queueTitle.value?.startsWith("Моя волна") == true) {
+            val posMs = player.getRealtimePositionMs()
+            val targetSong =
+                if (posMs > 3_500L) {
+                    player.currentSong.value
+                } else {
+                    val snap = player.queueSnapshot()
+                    snap.displayedItems.getOrNull(snap.currentIndex - 1) ?: player.currentSong.value
+                }
+            if (targetSong != null) {
+                AiWaveEngine.sharedInstance?.recordReplayOrBack(targetSong)
+            }
+        }
         player.skipToPrevious(
             repeatAll = _repeatMode.value == Player.REPEAT_MODE_ALL,
             resumePlayback = if (local && !_castState.value.isConnected) localSongChangeStartsPlayback() else player.wantsPlayback,
@@ -1722,6 +1724,7 @@ class PlayerConnection(
     }
 
     override fun onSongDisliked(songId: String) {
+        musicService?.markTrackFinalizedForDislike(songId)
         val targetSong =
             currentSong.value?.takeIf { it.id == songId }
                 ?: _queueSnapshot.value.displayedItems.firstOrNull { it.id == songId }

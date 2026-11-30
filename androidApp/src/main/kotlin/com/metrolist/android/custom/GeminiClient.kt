@@ -288,27 +288,38 @@ class GeminiClient(
         }
     }
 
-    /** В приоритете — самые быстрые и свежие доступные Flash / Flash-Lite модели, Pro и Gemma строго в резерве. */
+    /** Возвращает активные кулдауны моделей (модель -> оставшиеся секунды) для диагностики в настройках. */
+    fun activeCooldownsSec(): Map<String, Long> {
+        val now = System.currentTimeMillis()
+        return cooldownUntilMs.entries
+            .mapNotNull { (model, until) ->
+                val remSec = ((until - now) / 1_000L)
+                if (remSec > 0L) model to remSec else null
+            }.sortedByDescending { it.second }
+            .toMap()
+    }
+
+    /** В приоритете — ВСЕ flash-lite (500 RPD / 15 RPM) строго выше обычных flash (20 RPD / 5 RPM), затем pro, затем gemma-3. */
     private fun modelPriority(name: String): Int {
         val lower = name.lowercase()
         return when {
             lower == "gemini-3.5-flash-lite" || lower == "gemini-3.1-flash-lite" -> 1
             lower.startsWith("gemini-3") && lower.contains("flash-lite") && !lower.contains("preview") -> 2
-            lower == "gemini-3.5-flash" || lower == "gemini-3.1-flash" -> 3
-            lower.startsWith("gemini-3") && lower.contains("flash") && !lower.contains("preview") -> 4
-            lower == "gemini-2.5-flash-lite" -> 5
-            lower == "gemini-2.5-flash" -> 6
-            lower.startsWith("gemini-3") && lower.contains("flash-lite") -> 7
-            lower.startsWith("gemini-3") && lower.contains("flash") -> 8
-            lower == "gemini-2.0-flash-lite" -> 9
-            lower == "gemini-2.0-flash" -> 10
-            lower.contains("flash-lite") -> 11
-            lower.contains("flash") -> 12
-            lower.contains("2.5-pro") -> 16
-            lower.contains("pro") -> 18
-            lower.startsWith("gemma-3-27b") -> 22
-            lower.startsWith("gemma-3-12b") -> 23
-            lower.startsWith("gemma-3-") -> 24
+            lower == "gemini-2.5-flash-lite" -> 3
+            lower.startsWith("gemini-3") && lower.contains("flash-lite") -> 4
+            lower == "gemini-2.0-flash-lite" -> 5
+            lower.contains("flash-lite") -> 6
+            lower == "gemini-3.5-flash" || lower == "gemini-3.1-flash" -> 10
+            lower.startsWith("gemini-3") && lower.contains("flash") && !lower.contains("preview") -> 11
+            lower == "gemini-2.5-flash" -> 12
+            lower.startsWith("gemini-3") && lower.contains("flash") -> 13
+            lower == "gemini-2.0-flash" -> 14
+            lower.contains("flash") -> 15
+            lower.contains("2.5-pro") -> 20
+            lower.contains("pro") -> 22
+            lower.startsWith("gemma-3-27b") -> 25
+            lower.startsWith("gemma-3-12b") -> 26
+            lower.startsWith("gemma-3-") -> 27
             else -> 30
         }
     }
@@ -381,6 +392,8 @@ class GeminiClient(
                         Log.w(TAG, "Network error on $model: ${err.message}")
                         break
                     }
+
+                GeminiUsageTracker.recordRequest(model = model, httpCode = response.code)
 
                 when {
                     response.isSuccess -> {
@@ -655,10 +668,10 @@ class GeminiClient(
         val DEFAULT_MODELS =
             listOf(
                 "gemini-2.5-flash-lite",
+                "gemini-2.0-flash-lite",
                 "gemini-2.5-flash",
                 "gemini-3-flash-preview",
                 "gemini-2.0-flash",
-                "gemini-2.0-flash-lite",
                 "gemini-2.5-pro",
                 "gemma-3-27b-it",
             )
@@ -676,6 +689,9 @@ class MascotPhraseBank(
     @Volatile
     private var lastShownLine: String? = null
 
+    @Volatile
+    private var autoTracksSinceAi: Int = 0
+
     suspend fun nextPhraseForTrack(
         artist: String,
         title: String,
@@ -686,23 +702,58 @@ class MascotPhraseBank(
     ): String? =
         withContext(Dispatchers.IO) {
             val trackKey = "${artist.trim().lowercase()}::${title.trim().lowercase()}"
-
-            if (!forceFresh) {
-                synchronized(prefsLock) {
-                    loadTrackCache().optString(trackKey).takeIf { it.isNotBlank() }
-                }?.takeIf { it != lastShownLine }?.let { cached ->
-                    rememberShown(cached)
-                    return@withContext cached
-                }
-            }
-
             val now = System.currentTimeMillis()
             val lastTrackAiMs = prefs.getLong(KEY_LAST_TRACK_AI_MS, 0L)
-            val minCooldown = if (forceFresh) FORCE_REFRESH_COOLDOWN_MS else TRACK_AI_COOLDOWN_MS
 
-            if (hasGeminiKey && !geminiClient.hasActiveCooldown() && now - lastTrackAiMs >= minCooldown) {
+            if (forceFresh) {
+                if (hasGeminiKey && !geminiClient.hasActiveCooldown() && now - lastTrackAiMs >= FORCE_REFRESH_COOLDOWN_MS) {
+                    val generated = geminiClient.generateMascotLine(artist = artist, title = title, moodHint = moodLabel)
+                    prefs.edit().putLong(KEY_LAST_TRACK_AI_MS, System.currentTimeMillis()).apply()
+                    if (!generated.isNullOrBlank()) {
+                        autoTracksSinceAi = 0
+                        saveTrackPhrase(trackKey, generated)
+                        rememberShown(generated)
+                        return@withContext generated
+                    }
+                }
+                return@withContext pickFromMoodPool(
+                    moodKey = moodKey,
+                    moodLabel = moodLabel,
+                    hasGeminiKey = hasGeminiKey,
+                    now = now,
+                )
+            }
+
+            // 1. Сначала проверяем кэш по конкретному треку (0 API-запросов)
+            synchronized(prefsLock) {
+                loadTrackCache().optString(trackKey).takeIf { it.isNotBlank() }
+            }?.takeIf { it != lastShownLine }?.let { cached ->
+                rememberShown(cached)
+                return@withContext cached
+            }
+
+            autoTracksSinceAi += 1
+
+            // 2. Основной источник авто-фраз — moodPool (обновляется пачкой не чаще раза в 30 минут)
+            val poolChoice =
+                pickFromMoodPool(
+                    moodKey = moodKey,
+                    moodLabel = moodLabel,
+                    hasGeminiKey = hasGeminiKey,
+                    now = now,
+                )
+
+            // 3. Редкий точечный API-запрос: не чаще раза в 4 минуты И не чаще 1 раза на 3 трека
+            val canDoRareTrackAi =
+                hasGeminiKey &&
+                    !geminiClient.hasActiveCooldown() &&
+                    (now - lastTrackAiMs) >= TRACK_AI_COOLDOWN_MS &&
+                    autoTracksSinceAi >= AUTO_AI_EVERY_N_TRACKS
+
+            if (canDoRareTrackAi) {
                 val generated = geminiClient.generateMascotLine(artist = artist, title = title, moodHint = moodLabel)
                 prefs.edit().putLong(KEY_LAST_TRACK_AI_MS, System.currentTimeMillis()).apply()
+                autoTracksSinceAi = 0
                 if (!generated.isNullOrBlank()) {
                     saveTrackPhrase(trackKey, generated)
                     rememberShown(generated)
@@ -710,29 +761,43 @@ class MascotPhraseBank(
                 }
             }
 
-            var pool = synchronized(prefsLock) { loadMoodPool(moodKey) }
-            val lastPackMs = prefs.getLong(KEY_LAST_PACK_PREFIX + moodKey, 0L)
-            if (hasGeminiKey && !geminiClient.hasActiveCooldown() && pool.size < MIN_POOL_SIZE && now - lastPackMs >= PACK_REFRESH_COOLDOWN_MS) {
-                val fresh = geminiClient.generateMascotPhrasePack(moodHint = moodLabel, count = 12)
-                prefs.edit().putLong(KEY_LAST_PACK_PREFIX + moodKey, System.currentTimeMillis()).apply()
-                if (fresh.isNotEmpty()) {
-                    pool = (fresh + pool).distinct().take(MAX_MOOD_POOL)
-                    saveMoodPool(moodKey, pool)
-                }
+            if (poolChoice != null) {
+                rememberShown(poolChoice)
+                return@withContext poolChoice
             }
 
-            if (pool.isEmpty()) return@withContext null
-
-            val recentSnapshot = synchronized(prefsLock) { recentShownLines.toSet() }
-            val candidates =
-                pool
-                    .filterNot { it in recentSnapshot }
-                    .ifEmpty { pool.filterNot { it == lastShownLine } }
-                    .ifEmpty { pool }
-            val chosen = candidates.random()
-            rememberShown(chosen)
-            chosen
+            null
         }
+
+    private suspend fun pickFromMoodPool(
+        moodKey: String,
+        moodLabel: String,
+        hasGeminiKey: Boolean,
+        now: Long,
+    ): String? {
+        var pool = synchronized(prefsLock) { loadMoodPool(moodKey) }
+        val lastPackMs = prefs.getLong(KEY_LAST_PACK_PREFIX + moodKey, 0L)
+        if (hasGeminiKey &&
+            !geminiClient.hasActiveCooldown() &&
+            pool.size < MIN_POOL_SIZE &&
+            now - lastPackMs >= PACK_REFRESH_COOLDOWN_MS
+        ) {
+            val fresh = geminiClient.generateMascotPhrasePack(moodHint = moodLabel, count = 12)
+            prefs.edit().putLong(KEY_LAST_PACK_PREFIX + moodKey, System.currentTimeMillis()).apply()
+            if (fresh.isNotEmpty()) {
+                pool = (fresh + pool).distinct().take(MAX_MOOD_POOL)
+                saveMoodPool(moodKey, pool)
+            }
+        }
+        if (pool.isEmpty()) return null
+        val recentSnapshot = synchronized(prefsLock) { recentShownLines.toSet() }
+        val candidates =
+            pool
+                .filterNot { it in recentSnapshot }
+                .ifEmpty { pool.filterNot { it == lastShownLine } }
+                .ifEmpty { pool }
+        return candidates.random()
+    }
 
     private fun rememberShown(phrase: String) {
         lastShownLine = phrase
@@ -802,8 +867,9 @@ class MascotPhraseBank(
         private const val MAX_MOOD_POOL = 30
         private const val MIN_POOL_SIZE = 6
         private const val MAX_RECENT_SHOWN = 10
-        private const val TRACK_AI_COOLDOWN_MS = 25 * 1_000L
-        private const val FORCE_REFRESH_COOLDOWN_MS = 3 * 1_000L
-        private const val PACK_REFRESH_COOLDOWN_MS = 10 * 60 * 1_000L
+        private const val AUTO_AI_EVERY_N_TRACKS = 3
+        private const val TRACK_AI_COOLDOWN_MS = 4 * 60 * 1_000L
+        private const val FORCE_REFRESH_COOLDOWN_MS = 5 * 1_000L
+        private const val PACK_REFRESH_COOLDOWN_MS = 30 * 60 * 1_000L
     }
 }

@@ -1,15 +1,37 @@
-name: Build Personal Android APK
+name: Build & Release Metrolist++ APK
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Опубликовать APK в GitHub Releases'
+        type: boolean
+        default: true
+      release_tag:
+        description: 'Тег релиза (опционально, по умолчанию v<appVersion>)'
+        type: string
+        required: false
+        default: ''
+      release_name:
+        description: 'Заголовок релиза (опционально)'
+        type: string
+        required: false
+        default: ''
   push:
     branches:
       - main
       - master
+    paths-ignore:
+      - 'README.md'
+      - 'docs/**'
+  tags:
+    - 'v*'
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -26,18 +48,103 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Prepare persistent debug keystore
+        run: |
+          mkdir -p ~/.android .github/signing
+          if [ -f .github/signing/debug.keystore ]; then
+            cp .github/signing/debug.keystore ~/.android/debug.keystore
+          else
+            keytool -genkey -v \
+              -keystore .github/signing/debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            cp .github/signing/debug.keystore ~/.android/debug.keystore
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -f .github/signing/debug.keystore
+            git commit -m "chore: persist debug signing keystore [skip ci]"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+
       - name: Build Debug APK
         run: |
           chmod +x gradlew
           ./gradlew :androidApp:assembleDebug
 
-      - name: Check generated APKs
-        run: find androidApp/build/outputs/apk -type f -name "*.apk"
+      - name: Package APK files
+        run: |
+          APK_SRC=$(find androidApp/build/outputs/apk/debug -type f -name "*.apk" | head -n 1)
+          if [ -z "$APK_SRC" ]; then
+            echo "Debug APK not found!"
+            exit 1
+          fi
+          APP_VERSION=$(grep -E '^appVersion=' gradle.properties | cut -d'=' -f2 | tr -d '\r')
+          mkdir -p dist
+          cp "$APK_SRC" "dist/MetrolistPlusPlus.apk"
+          cp "$APK_SRC" "dist/MetrolistPlusPlus-v${APP_VERSION}.apk"
+          echo "APP_VERSION=${APP_VERSION}" >> "$GITHUB_ENV"
+          ls -lh dist/
 
-      - name: Upload Debug APK
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: metrolist-debug-apk
-          path: androidApp/build/outputs/apk/**/*.apk
+          name: metrolist-plusplus-apk
+          path: dist/*.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Publish GitHub Release
+        if: >-
+          github.event_name == 'push' ||
+          (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_TITLE: ${{ inputs.release_name }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="v${APP_VERSION}"
+          fi
+
+          if [ -n "$INPUT_TITLE" ]; then
+            TITLE="$INPUT_TITLE"
+          else
+            TITLE="Metrolist++ ${TAG}"
+          fi
+
+          cat <<'EOF' > release_notes.md
+          ## Metrolist++ — Гибридный музыкальный клиент для Android
+
+          **Яндекс.Музыка · ВКонтакте · Deezer · YouTube Music · ИИ-волна на Gemini · Живой маскот**
+
+          ### Что нового в релизе
+          - **Гибридный аудиодвижок и антицензура РФ:** русскоязычные треки (включая латинских РУ-артистов) идут в приоритете через Яндекс.Музыку 320 kbps; в VK автоматически уходят только реально удалённые, обрезанные (>=4 с), запиканные (потерян Explicit) треки и изъятые каталоги.
+          - **ИИ-волна «Моя волна» на Gemini:** автокаскад моделей (`Flash-Lite → Flash → Pro → Gemma`) со счётчиком суточных квот (RPD), Time Decay, Session Drift, мгновенным стартом при смене фильтров и прогревом **28 треков в дорогу** в кэш 4 ГБ.
+          - **Живой маскот и плавный UI:** AGSL-маскот с реакцией на бас и бесплатными репликами событий, исправленная шторка настроек волны без мерцания и дёрганий при свайпе, единый стиль наших настроек на родных карточках Material 3 и очищенные стоковые разделы.
+          - **Нативные витрины Главной:** отдельные ленты для Яндекса (Плейлист дня, Чарт, Артисты, Новые релизы, Премьера, Дежавю), VK (Рекомендации, Чарт, Артисты, Новинки), Deezer (Мировой чарт, Топ артистов, Новые релизы) и YouTube Music.
+          - **Звук, кэш и бэкап:** собственный кроссфейд Волны (2 / 3 / 4 с), умная нормализация громкости с антиклипом, 4 ГБ FIFO-кэш + защищённый кэш лайков, полный `.json`-бэкап и тихий автобэкап раз в 5 дней.
+
+          ### Установка
+          1. Скачай `MetrolistPlusPlus.apk` ниже и установи на Android 7.0+.
+          2. Сборка подписана постоянным ключом — все следующие версии ставятся поверх без потери данных. *(Если ранее стояла старая сборка до 30.11.2026 — сначала сохрани `.json`-бэкап в настройках, переустанови APK и загрузи бэкап обратно.)*
+          EOF
+          printf '\n---\n<sub>Сборка #%s · Коммит `%s`</sub>\n' "${GITHUB_RUN_NUMBER}" "${GITHUB_SHA:0:7}" >> release_notes.md
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/MetrolistPlusPlus.apk" "dist/MetrolistPlusPlus-v${APP_VERSION}.apk" --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file release_notes.md --latest
+          else
+            gh release create "$TAG" "dist/MetrolistPlusPlus.apk" "dist/MetrolistPlusPlus-v${APP_VERSION}.apk" \
+              --title "$TITLE" \
+              --notes-file release_notes.md \
+              --latest
+          fi

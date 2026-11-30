@@ -95,7 +95,7 @@ internal fun SettingsUiRegistryBuilder.registerPlaybackSettings(host: SharedSett
                 range = 5f..30f,
                 steps = 4,
             ) { settings.seekDurationSeconds = it.roundToInt() }
-            if (host.platform != SettingsPlatform.DESKTOP) {
+            if (host.platform != SettingsPlatform.DESKTOP && host.platform != SettingsPlatform.ANDROID) {
                 switch(
                     id = "seekExtraSeconds",
                     title = stringResource(Res.string.seek_seconds_addup),
@@ -103,25 +103,19 @@ internal fun SettingsUiRegistryBuilder.registerPlaybackSettings(host: SharedSett
                     checked = settings.seekExtraSeconds,
                 ) { settings.seekExtraSeconds = it }
             }
-            switch(
-                id = "varispeed",
-                title = stringResource(Res.string.varispeed),
-                description = stringResource(Res.string.varispeed_description),
-                checked = settings.varispeed,
-            ) { enabled ->
-                settings.varispeed = enabled
-                if (enabled) {
-                    settings.playbackPitch = settings.playbackSpeed
-                    host.onFloatSettingChanged(SettingsChangeEffect.PLAYBACK_PITCH, settings.playbackPitch)
-                }
-            }
-            if (host.platform == SettingsPlatform.ANDROID) {
+            if (host.platform != SettingsPlatform.ANDROID) {
                 switch(
-                    id = "audioTrackPlaybackParams",
-                    title = stringResource(Res.string.audio_track_playback_params),
-                    description = stringResource(Res.string.audio_track_playback_params_description),
-                    checked = settings.audioTrackPlaybackParams,
-                ) { settings.audioTrackPlaybackParams = it }
+                    id = "varispeed",
+                    title = stringResource(Res.string.varispeed),
+                    description = stringResource(Res.string.varispeed_description),
+                    checked = settings.varispeed,
+                ) { enabled ->
+                    settings.varispeed = enabled
+                    if (enabled) {
+                        settings.playbackPitch = settings.playbackSpeed
+                        host.onFloatSettingChanged(SettingsChangeEffect.PLAYBACK_PITCH, settings.playbackPitch)
+                    }
+                }
             }
             if (host.platform == SettingsPlatform.DESKTOP) {
                 val playbackSpeed = host.playbackSpeedOverride ?: settings.playbackSpeed
@@ -171,42 +165,44 @@ internal fun SettingsUiRegistryBuilder.registerPlaybackSettings(host: SharedSett
                     description = stringResource(Res.string.settings_equalizer_overview),
                 )
             }
-            switch(
-                id = "crossfadeEnabled",
-                title = stringResource(Res.string.crossfade),
-                description = stringResource(Res.string.track_transition_fade_desc),
-                checked = settings.crossfadeEnabled,
-            ) {
-                settings.crossfadeEnabled = it
-                host.onSettingChanged(SettingsChangeEffect.AUDIO, null)
-            }
-            inlineSlider(
-                id = "crossfadeDuration",
-                title = stringResource(Res.string.crossfade_duration),
-                valueLabel =
-                    pluralStringResource(
-                        Res.plurals.seconds,
-                        settings.crossfadeDuration.roundToInt(),
-                        settings.crossfadeDuration.roundToInt(),
-                    ),
-                value = settings.crossfadeDuration,
-                defaultValue = settings.defaultValue(settings::crossfadeDuration),
-                range = 1f..15f,
-                steps = 13,
-                enabled = settings.crossfadeEnabled,
-            ) {
-                settings.crossfadeDuration = it.roundToInt().toFloat()
-                host.onSettingChanged(SettingsChangeEffect.AUDIO, null)
-            }
-            switch(
-                id = "crossfadeGapless",
-                title = stringResource(Res.string.crossfade_gapless),
-                description = stringResource(Res.string.crossfade_gapless_desc),
-                checked = settings.crossfadeGapless,
-                enabled = settings.crossfadeEnabled,
-            ) {
-                settings.crossfadeGapless = it
-                host.onSettingChanged(SettingsChangeEffect.AUDIO, null)
+            if (host.platform != SettingsPlatform.ANDROID) {
+                switch(
+                    id = "crossfadeEnabled",
+                    title = stringResource(Res.string.crossfade),
+                    description = stringResource(Res.string.track_transition_fade_desc),
+                    checked = settings.crossfadeEnabled,
+                ) {
+                    settings.crossfadeEnabled = it
+                    host.onSettingChanged(SettingsChangeEffect.AUDIO, null)
+                }
+                inlineSlider(
+                    id = "crossfadeDuration",
+                    title = stringResource(Res.string.crossfade_duration),
+                    valueLabel =
+                        pluralStringResource(
+                            Res.plurals.seconds,
+                            settings.crossfadeDuration.roundToInt(),
+                            settings.crossfadeDuration.roundToInt(),
+                        ),
+                    value = settings.crossfadeDuration,
+                    defaultValue = settings.defaultValue(settings::crossfadeDuration),
+                    range = 1f..15f,
+                    steps = 13,
+                    enabled = settings.crossfadeEnabled,
+                ) {
+                    settings.crossfadeDuration = it.roundToInt().toFloat()
+                    host.onSettingChanged(SettingsChangeEffect.AUDIO, null)
+                }
+                switch(
+                    id = "crossfadeGapless",
+                    title = stringResource(Res.string.crossfade_gapless),
+                    description = stringResource(Res.string.crossfade_gapless_desc),
+                    checked = settings.crossfadeGapless,
+                    enabled = settings.crossfadeEnabled,
+                ) {
+                    settings.crossfadeGapless = it
+                    host.onSettingChanged(SettingsChangeEffect.AUDIO, null)
+                }
             }
         }
         group("queue", stringResource(Res.string.queue)) {
@@ -242,12 +238,14 @@ internal fun SettingsUiRegistryBuilder.registerPlaybackSettings(host: SharedSett
                 description = stringResource(Res.string.prevent_duplicate_tracks_in_queue_desc),
                 checked = settings.preventDuplicateTracksInQueue,
             ) { settings.preventDuplicateTracksInQueue = it }
-            switch(
-                id = "autoLoadMore",
-                title = stringResource(Res.string.auto_load_more),
-                description = stringResource(Res.string.auto_load_more_desc),
-                checked = settings.autoLoadMore,
-            ) { settings.autoLoadMore = it }
+            if (host.platform != SettingsPlatform.ANDROID) {
+                switch(
+                    id = "autoLoadMore",
+                    title = stringResource(Res.string.auto_load_more),
+                    description = stringResource(Res.string.auto_load_more_desc),
+                    checked = settings.autoLoadMore,
+                ) { settings.autoLoadMore = it }
+            }
             switch(
                 id = "rememberShuffleRepeat",
                 title = stringResource(Res.string.remember_shuffle_and_repeat),

@@ -2,6 +2,7 @@ package com.metrolist.android.custom
 
 import android.content.Context
 import android.util.Log
+import com.metrolist.shared.model.ArtistItem
 import com.metrolist.shared.model.ArtistTiny
 import com.metrolist.shared.model.SearchFilter
 import com.metrolist.shared.model.SongItem
@@ -79,6 +80,26 @@ data class ExternalCatalogTrack(
     }
 }
 
+data class ExternalCatalogArtist(
+    val source: String,
+    val externalId: String,
+    val name: String,
+    val imageUrl: String? = null,
+) {
+    fun toArtistItem(): ArtistItem {
+        val safeId =
+            externalId.ifBlank {
+                "ext_artist_${source}_${TrackMatcher.normalize(name)}".take(64)
+            }
+        val prefixedId = if (safeId.startsWith("ext_artist_")) safeId else "ext_artist_$safeId"
+        return ArtistItem(
+            id = prefixedId,
+            title = name,
+            thumbnail = imageUrl?.takeIf { it.isNotBlank() } ?: CustomMascotAssets.fallbackCoverUri,
+        )
+    }
+}
+
 data class HomeCatalogSnapshot(
     val yandexChart: List<ExternalCatalogTrack> = emptyList(),
     val yandexNewReleases: List<ExternalCatalogTrack> = emptyList(),
@@ -86,10 +107,17 @@ data class HomeCatalogSnapshot(
     val yandexDailyTracks: List<ExternalCatalogTrack> = emptyList(),
     val yandexPremiereTitle: String = "Премьера",
     val yandexPremiereTracks: List<ExternalCatalogTrack> = emptyList(),
+    val yandexDejaVuTitle: String = "Дежавю",
+    val yandexDejaVuTracks: List<ExternalCatalogTrack> = emptyList(),
+    val yandexArtists: List<ExternalCatalogArtist> = emptyList(),
     val vkChart: List<ExternalCatalogTrack> = emptyList(),
     val vkPopular: List<ExternalCatalogTrack> = emptyList(),
+    val vkNewReleases: List<ExternalCatalogTrack> = emptyList(),
+    val vkArtists: List<ExternalCatalogArtist> = emptyList(),
     val vkMyMusic: List<ExternalCatalogTrack> = emptyList(),
     val deezerChart: List<ExternalCatalogTrack> = emptyList(),
+    val deezerNewReleases: List<ExternalCatalogTrack> = emptyList(),
+    val deezerArtists: List<ExternalCatalogArtist> = emptyList(),
     val releaseRadar: List<ExternalCatalogTrack> = emptyList(),
     val updatedAtMs: Long = 0L,
 ) {
@@ -99,10 +127,15 @@ data class HomeCatalogSnapshot(
                 yandexNewReleases.isNotEmpty() ||
                 yandexDailyTracks.isNotEmpty() ||
                 yandexPremiereTracks.isNotEmpty() ||
+                yandexDejaVuTracks.isNotEmpty() ||
+                yandexArtists.isNotEmpty() ||
                 vkChart.isNotEmpty() ||
                 vkPopular.isNotEmpty() ||
-                vkMyMusic.isNotEmpty() ||
+                vkNewReleases.isNotEmpty() ||
+                vkArtists.isNotEmpty() ||
                 deezerChart.isNotEmpty() ||
+                deezerNewReleases.isNotEmpty() ||
+                deezerArtists.isNotEmpty() ||
                 releaseRadar.isNotEmpty()
 }
 
@@ -128,29 +161,39 @@ class CustomCatalogProvider(
 
     suspend fun loadHomeSnapshot(): HomeCatalogSnapshot =
         coroutineScope {
-            val yandexChartTask = async { fetchYandexChart(24) }
+            val yandexChartTask = async { fetchYandexChartWithArtists(24) }
             val yandexNewTask = async { fetchYandexNewReleases(24) }
             val yandexPersonalTask = async { fetchYandexPersonalMixes() }
             val vkBundleTask = async { fetchVkHomeBundle() }
             val deezerChartTask = async { deezerClient().fetchChart(24) }
+            val deezerArtistsTask = async { deezerClient().fetchChartArtists(18) }
+            val deezerNewTask = async { deezerClient().fetchNewReleaseTracks(20) }
 
             val yandexNew = yandexNewTask.await().distinctBy { it.externalId }
             val radarTask = async { fetchReleaseRadar(limit = 20, preloadedYandexNew = yandexNew) }
 
-            val (dailyPair, premierePair) = yandexPersonalTask.await()
-            val (vkRecs, vkPop, vkMine) = vkBundleTask.await()
+            val (ymChart, ymArtists) = yandexChartTask.await()
+            val (dailyPair, premierePair, dejaVuPair) = yandexPersonalTask.await()
+            val vkBundle = vkBundleTask.await()
 
             HomeCatalogSnapshot(
-                yandexChart = yandexChartTask.await().distinctBy { it.externalId },
+                yandexChart = ymChart.distinctBy { it.externalId },
                 yandexNewReleases = yandexNew,
                 yandexDailyTitle = dailyPair.first,
                 yandexDailyTracks = dailyPair.second.distinctBy { it.externalId },
                 yandexPremiereTitle = premierePair.first,
                 yandexPremiereTracks = premierePair.second.distinctBy { it.externalId },
-                vkChart = vkRecs.distinctBy { it.externalId },
-                vkPopular = vkPop.distinctBy { it.externalId },
-                vkMyMusic = vkMine.distinctBy { it.externalId },
+                yandexDejaVuTitle = dejaVuPair.first,
+                yandexDejaVuTracks = dejaVuPair.second.distinctBy { it.externalId },
+                yandexArtists = ymArtists.distinctBy { it.name.lowercase() },
+                vkChart = vkBundle.recs.distinctBy { it.externalId },
+                vkPopular = vkBundle.popular.distinctBy { it.externalId },
+                vkNewReleases = vkBundle.newReleases.distinctBy { it.externalId },
+                vkArtists = vkBundle.artists.distinctBy { it.name.lowercase() },
+                vkMyMusic = emptyList(),
                 deezerChart = deezerChartTask.await().distinctBy { it.externalId },
+                deezerNewReleases = deezerNewTask.await().distinctBy { it.externalId },
+                deezerArtists = deezerArtistsTask.await().distinctBy { it.name.lowercase() },
                 releaseRadar =
                     radarTask
                         .await()
@@ -214,6 +257,7 @@ class CustomCatalogProvider(
             fun addUnique(items: List<ExternalCatalogTrack>) {
                 for (item in items) {
                     if (combined.size >= limit) break
+                    if (!WaveQualityValidator.isRealCatalogTrack(item)) continue
                     val key = CustomConfigStore.buildTrackKey(item.artist, item.title).ifBlank { item.externalId }
                     if (key.isNotBlank() && seen.add(key)) {
                         combined.add(item)
@@ -229,9 +273,25 @@ class CustomCatalogProvider(
             combined
         }
 
-    private suspend fun fetchYandexPersonalMixes(): Pair<Pair<String, List<ExternalCatalogTrack>>, Pair<String, List<ExternalCatalogTrack>>> =
+    private data class VkHomeBundle(
+        val recs: List<ExternalCatalogTrack> = emptyList(),
+        val popular: List<ExternalCatalogTrack> = emptyList(),
+        val newReleases: List<ExternalCatalogTrack> = emptyList(),
+        val artists: List<ExternalCatalogArtist> = emptyList(),
+    )
+
+    private suspend fun fetchYandexPersonalMixes(): Triple<
+        Pair<String, List<ExternalCatalogTrack>>,
+        Pair<String, List<ExternalCatalogTrack>>,
+        Pair<String, List<ExternalCatalogTrack>>,
+    > =
         withContext(Dispatchers.IO) {
-            val emptyResult = ("Плейлист дня" to emptyList<ExternalCatalogTrack>()) to ("Премьера" to emptyList<ExternalCatalogTrack>())
+            val emptyResult =
+                Triple(
+                    "Плейлист дня" to emptyList<ExternalCatalogTrack>(),
+                    "Премьера" to emptyList<ExternalCatalogTrack>(),
+                    "Дежавю" to emptyList<ExternalCatalogTrack>(),
+                )
             val token = sanitizeYandexToken(configStore.current.yandexToken)
             if (token.isBlank()) return@withContext emptyResult
 
@@ -290,6 +350,18 @@ class CustomCatalogProvider(
                                     it.title.contains("новин", ignoreCase = true)
                             )
                     } ?: refs.firstOrNull { it != dailyRef }
+                val dejaVuRef =
+                    refs.firstOrNull {
+                        it != dailyRef &&
+                            it != premiereRef &&
+                            (
+                                it.genType.contains("never") ||
+                                    it.genType.contains("dejavu") ||
+                                    it.genType.contains("missed") ||
+                                    it.title.contains("дежавю", ignoreCase = true) ||
+                                    it.title.contains("тайник", ignoreCase = true)
+                            )
+                    } ?: refs.firstOrNull { it != dailyRef && it != premiereRef }
 
                 suspend fun loadPlaylistTracks(ref: PlaylistRef?): Pair<String, List<ExternalCatalogTrack>> {
                     if (ref == null) return "" to emptyList()
@@ -318,10 +390,15 @@ class CustomCatalogProvider(
                 coroutineScope {
                     val dailyTask = async { loadPlaylistTracks(dailyRef) }
                     val premTask = async { loadPlaylistTracks(premiereRef) }
+                    val dejaTask = async { loadPlaylistTracks(dejaVuRef) }
                     val d = dailyTask.await()
                     val p = premTask.await()
-                    (d.first.ifBlank { "Плейлист дня" } to d.second) to
-                        (p.first.ifBlank { "Премьера" } to p.second)
+                    val dj = dejaTask.await()
+                    Triple(
+                        d.first.ifBlank { "Плейлист дня" } to d.second,
+                        p.first.ifBlank { "Премьера" } to p.second,
+                        dj.first.ifBlank { "Дежавю" } to dj.second,
+                    )
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -331,17 +408,18 @@ class CustomCatalogProvider(
         }
 
     /**
-     * Загружает 3 отдельные полки для вкладки VK через веб-сессию (`web.api.vk.ru`, `6287487`).
+     * Загружает нативные витрины для вкладки VK: Рекомендации, Популярное/Чарт, Новинки и Артисты
+     * (без «Моей музыки VK»).
      */
-    private suspend fun fetchVkHomeBundle(): Triple<List<ExternalCatalogTrack>, List<ExternalCatalogTrack>, List<ExternalCatalogTrack>> =
+    private suspend fun fetchVkHomeBundle(): VkHomeBundle =
         withContext(Dispatchers.IO) {
             val rawStored = configStore.current.vkToken
-            var token = VkWebSession.resolveAccessToken(rawStored) ?: return@withContext Triple(emptyList(), emptyList(), emptyList())
+            var token = VkWebSession.resolveAccessToken(rawStored) ?: return@withContext VkHomeBundle()
 
-            suspend fun callVk(
+            suspend fun callVkRaw(
                 calls: List<Triple<String, String, Map<String, String>>>,
                 allowRefresh: Boolean = true,
-            ): List<ExternalCatalogTrack> {
+            ): JSONObject? {
                 for ((host, method, params) in calls) {
                     val ver = if (method.startsWith("catalog.")) "5.236" else "5.131"
                     val res =
@@ -366,17 +444,12 @@ class CustomCatalogProvider(
                                         val fresh = VkWebSession.resolveAccessToken(rawStored, forceRefresh = true)
                                         if (!fresh.isNullOrBlank()) {
                                             token = fresh
-                                            return callVk(calls, allowRefresh = false)
+                                            return callVkRaw(calls, allowRefresh = false)
                                         }
                                     }
                                     null
                                 } else {
-                                    val respObj = root.optJSONObject("response")
-                                    val arr =
-                                        respObj?.optJSONArray("items")
-                                            ?: respObj?.optJSONArray("audios")
-                                            ?: root.optJSONArray("response")
-                                    parseVkAudioArray(arr, rejectUnavailableUrl = true).take(24)
+                                    root
                                 }
                             }
                         } catch (e: CancellationException) {
@@ -384,36 +457,117 @@ class CustomCatalogProvider(
                         } catch (_: Exception) {
                             null
                         }
-                    if (!res.isNullOrEmpty()) return res
+                    if (res != null) return res
                 }
-                return emptyList()
+                return null
             }
 
-            val recs =
-                callVk(
+            fun extractTracks(root: JSONObject?): List<ExternalCatalogTrack> {
+                if (root == null) return emptyList()
+                val respObj = root.optJSONObject("response")
+                val arr =
+                    respObj?.optJSONArray("items")
+                        ?: respObj?.optJSONArray("audios")
+                        ?: root.optJSONArray("response")
+                return parseVkAudioArray(arr, rejectUnavailableUrl = true).take(24)
+            }
+
+            val recsRoot =
+                callVkRaw(
                     listOf(
                         Triple(WEB_API_RU_HOST, "audio.getRecommendations", mapOf("count" to "24", "shuffle" to "1")),
-                        Triple(WEB_API_RU_HOST, "catalog.getAudio", mapOf("need_blocks" to "1")),
                         Triple(API_VK_COM_HOST, "audio.getRecommendations", mapOf("count" to "24", "shuffle" to "1")),
                     ),
                 )
-            delay(380L)
-            val popular =
-                callVk(
+            val recs = extractTracks(recsRoot)
+            delay(320L)
+
+            val popRoot =
+                callVkRaw(
                     listOf(
                         Triple(WEB_API_RU_HOST, "audio.getPopular", mapOf("count" to "24")),
                         Triple(API_VK_COM_HOST, "audio.getPopular", mapOf("count" to "24")),
                     ),
                 )
-            delay(380L)
-            val myMusic =
-                callVk(
+            val popular = extractTracks(popRoot)
+            delay(320L)
+
+            // Из catalog.getAudio вытаскиваем новинки и карточки артистов с фото
+            val catalogRoot =
+                callVkRaw(
                     listOf(
-                        Triple(WEB_API_RU_HOST, "audio.get", mapOf("count" to "24", "offset" to "0")),
-                        Triple(API_VK_COM_HOST, "audio.get", mapOf("count" to "24", "offset" to "0")),
+                        Triple(WEB_API_RU_HOST, "catalog.getAudio", mapOf("need_blocks" to "1")),
                     ),
                 )
-            Triple(recs, popular, myMusic)
+            val catalogResp = catalogRoot?.optJSONObject("response")
+            val catalogTracks = parseVkAudioArray(catalogResp?.optJSONArray("audios"), rejectUnavailableUrl = true)
+            val seenTrackIds = (recs + popular).mapTo(HashSet()) { it.externalId }
+            val newReleases =
+                catalogTracks
+                    .filter { it.externalId !in seenTrackIds && WaveQualityValidator.isRealCatalogTrack(it) }
+                    .take(20)
+                    .ifEmpty { catalogTracks.take(20) }
+
+            val vkArtists = mutableListOf<ExternalCatalogArtist>()
+            val seenArtistKeys = HashSet<String>()
+            val artistsArr = catalogResp?.optJSONArray("artists")
+            if (artistsArr != null) {
+                for (i in 0 until artistsArr.length()) {
+                    val a = artistsArr.optJSONObject(i) ?: continue
+                    val name = a.optString("name").trim()
+                    val id = a.optString("id").trim()
+                    if (name.length < 2) continue
+                    val norm = CustomConfigStore.buildArtistKey(name)
+                    if (norm.isBlank() || !seenArtistKeys.add(norm)) continue
+                    val photoArr = a.optJSONArray("photo")
+                    var bestPhoto: String? = null
+                    if (photoArr != null && photoArr.length() > 0) {
+                        var maxW = -1
+                        for (p in 0 until photoArr.length()) {
+                            val po = photoArr.optJSONObject(p) ?: continue
+                            val w = po.optInt("width", 0)
+                            val u = po.optString("url").trim()
+                            if (u.isNotBlank() && w >= maxW) {
+                                maxW = w
+                                bestPhoto = u
+                            }
+                        }
+                    }
+                    vkArtists.add(
+                        ExternalCatalogArtist(
+                            source = "vk",
+                            externalId = if (id.isNotBlank()) "vk_art_$id" else "",
+                            name = name,
+                            imageUrl = bestPhoto,
+                        ),
+                    )
+                }
+            }
+            // Если каталог вернул мало артистов — добираем популярных артистов из рекомендаций и чарта VK
+            if (vkArtists.size < 10) {
+                for (t in (recs + popular + newReleases)) {
+                    if (vkArtists.size >= 16) break
+                    val primary = CustomConfigStore.splitArtistNames(t.artist).firstOrNull()?.trim().orEmpty()
+                    if (primary.length < 2) continue
+                    val norm = CustomConfigStore.buildArtistKey(primary)
+                    if (norm.isBlank() || !seenArtistKeys.add(norm)) continue
+                    vkArtists.add(
+                        ExternalCatalogArtist(
+                            source = "vk",
+                            externalId = "",
+                            name = primary,
+                            imageUrl = t.coverUrl,
+                        ),
+                    )
+                }
+            }
+
+            VkHomeBundle(
+                recs = recs.ifEmpty { catalogTracks.take(24) },
+                popular = popular,
+                newReleases = newReleases,
+                artists = vkArtists.take(18),
+            )
         }
 
     suspend fun searchYandexTracks(
@@ -708,6 +862,11 @@ class CustomCatalogProvider(
         }
 
     suspend fun fetchYandexChart(limit: Int = 25): List<ExternalCatalogTrack> =
+        fetchYandexChartWithArtists(limit).first
+
+    suspend fun fetchYandexChartWithArtists(
+        limit: Int = 25,
+    ): Pair<List<ExternalCatalogTrack>, List<ExternalCatalogArtist>> =
         withContext(Dispatchers.IO) {
             val token = sanitizeYandexToken(configStore.current.yandexToken)
             val headers =
@@ -718,24 +877,56 @@ class CustomCatalogProvider(
                 }
             try {
                 val resp = CustomHttp.get("${yandexApiBase()}/landing3/chart", headers = headers, timeoutMs = 10_000)
-                if (!resp.isSuccess) return@withContext emptyList()
+                if (!resp.isSuccess) return@withContext emptyList<ExternalCatalogTrack>() to emptyList()
                 val chartTracks =
                     JSONObject(resp.body)
                         .optJSONObject("result")
                         ?.optJSONObject("chart")
                         ?.optJSONArray("tracks")
-                        ?: return@withContext emptyList()
+                        ?: return@withContext emptyList<ExternalCatalogTrack>() to emptyList()
 
-                buildList {
-                    for (i in 0 until minOf(chartTracks.length(), limit)) {
-                        val trackObj = chartTracks.optJSONObject(i)?.optJSONObject("track") ?: continue
-                        parseYandexTrack(trackObj)?.let(::add)
+                val tracks = mutableListOf<ExternalCatalogTrack>()
+                val artists = mutableListOf<ExternalCatalogArtist>()
+                val seenArtistKeys = HashSet<String>()
+
+                for (i in 0 until minOf(chartTracks.length(), maxOf(limit, 35))) {
+                    val trackObj = chartTracks.optJSONObject(i)?.optJSONObject("track") ?: continue
+                    val parsed = parseYandexTrack(trackObj)
+                    if (parsed != null && tracks.size < limit) {
+                        tracks.add(parsed)
+                    }
+                    if (artists.size < 18) {
+                        val artArr = trackObj.optJSONArray("artists")
+                        if (artArr != null) {
+                            for (a in 0 until artArr.length()) {
+                                val aObj = artArr.optJSONObject(a) ?: continue
+                                val aName = aObj.optString("name").trim()
+                                val aId = aObj.optString("id").trim()
+                                if (aName.length < 2) continue
+                                val norm = CustomConfigStore.buildArtistKey(aName)
+                                if (norm.isBlank() || !seenArtistKeys.add(norm)) continue
+                                val aCoverUri =
+                                    aObj.optJSONObject("cover")?.optString("uri").orEmpty()
+                                        .ifBlank { aObj.optString("ogImage") }
+                                val avatar = formatYandexCover(aCoverUri) ?: parsed?.coverUrl
+                                artists.add(
+                                    ExternalCatalogArtist(
+                                        source = "yandex",
+                                        externalId = if (aId.isNotBlank()) "ym_art_$aId" else "",
+                                        name = aName,
+                                        imageUrl = avatar,
+                                    ),
+                                )
+                                if (artists.size >= 18) break
+                            }
+                        }
                     }
                 }
+                tracks to artists
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                emptyList()
+                emptyList<ExternalCatalogTrack>() to emptyList()
             }
         }
 
@@ -759,49 +950,80 @@ class CustomCatalogProvider(
 
                 val albumIds =
                     buildList {
-                        for (i in 0 until minOf(albumIdsArr.length(), limit)) {
+                        for (i in 0 until minOf(albumIdsArr.length(), maxOf(limit, 16))) {
                             val id = albumIdsArr.optString(i).trim()
                             if (id.isNotBlank()) add(id)
                         }
                     }
                 if (albumIds.isEmpty()) return@withContext emptyList()
 
-                val albumsBody =
-                    postForm(
-                        url = "${yandexApiBase()}/albums",
-                        formBody = "album-ids=${CustomHttp.urlEncode(albumIds.joinToString(","))}",
-                        headers = headers,
-                    ) ?: return@withContext emptyList()
+                val expanded = mutableListOf<ExternalCatalogTrack>()
+                val seenIds = HashSet<String>()
+                for (chunk in albumIds.take(18).chunked(4)) {
+                    if (expanded.size >= limit) break
+                    val batchTracks =
+                        coroutineScope {
+                            chunk.map { albId ->
+                                async(Dispatchers.IO) {
+                                    try {
+                                        val albResp =
+                                            CustomHttp.get(
+                                                url = "${yandexApiBase()}/albums/$albId/with-tracks",
+                                                headers = headers,
+                                                timeoutMs = 5_000,
+                                            )
+                                        if (!albResp.isSuccess) return@async emptyList<ExternalCatalogTrack>()
+                                        val resultObj = JSONObject(albResp.body).optJSONObject("result") ?: return@async emptyList()
+                                        val albTitle = resultObj.optString("title").trim()
+                                        val albType = resultObj.optString("type").trim()
+                                        if (WaveQualityValidator.isReissueOrCompilationAlbum(albTitle, albType)) {
+                                            return@async emptyList()
+                                        }
+                                        val rawDate = resultObj.optString("releaseDate").trim()
+                                        val albYear =
+                                            resultObj.optInt("year", 0).takeIf { it in 1900..2100 }
+                                                ?: rawDate.takeIf { it.length >= 4 }?.take(4)?.toIntOrNull()?.takeIf { it in 1900..2100 }
+                                        val albDateMs = parseIsoDateMs(rawDate)
+                                        val albCover = formatYandexCover(resultObj.optString("coverUri"))
+                                        val volumes = resultObj.optJSONArray("volumes") ?: return@async emptyList()
 
-                val albumsArr = JSONObject(albumsBody).optJSONArray("result") ?: return@withContext emptyList()
-                buildList {
-                    for (i in 0 until albumsArr.length()) {
-                        val obj = albumsArr.optJSONObject(i) ?: continue
-                        val id = obj.optString("id").trim()
-                        val title = obj.optString("title").trim()
-                        if (id.isBlank() || title.isBlank()) continue
-                        val artist = parseYandexArtists(obj.optJSONArray("artists"))
-                        val cover = formatYandexCover(obj.optString("coverUri"))
-                        val explicit = obj.optString("contentWarning").equals("explicit", ignoreCase = true)
-                        val rawDate = obj.optString("releaseDate").trim()
-                        val relYear =
-                            obj.optInt("year", 0).takeIf { it in 1900..2100 }
-                                ?: rawDate.takeIf { it.length >= 4 }?.take(4)?.toIntOrNull()?.takeIf { it in 1900..2100 }
-                        val relDateMs = parseIsoDateMs(rawDate)
-                        add(
-                            ExternalCatalogTrack(
-                                source = "yandex",
-                                externalId = "ym_alb_$id",
-                                artist = artist,
-                                title = title,
-                                coverUrl = cover,
-                                isExplicit = explicit,
-                                releaseYear = relYear,
-                                releaseDateMs = relDateMs,
-                            ),
-                        )
+                                        val picked = mutableListOf<ExternalCatalogTrack>()
+                                        for (v in 0 until volumes.length()) {
+                                            if (picked.size >= 2) break
+                                            val vol = volumes.optJSONArray(v) ?: continue
+                                            for (t in 0 until vol.length()) {
+                                                if (picked.size >= 2) break
+                                                val trObj = vol.optJSONObject(t) ?: continue
+                                                val parsed = parseYandexTrack(trObj) ?: continue
+                                                if (parsed.durationSec != null && parsed.durationSec < 60L) continue
+                                                val enriched =
+                                                    parsed.copy(
+                                                        coverUrl = parsed.coverUrl ?: albCover,
+                                                        releaseYear = parsed.releaseYear ?: albYear,
+                                                        releaseDateMs = parsed.releaseDateMs ?: albDateMs,
+                                                    )
+                                                if (WaveQualityValidator.isRealCatalogTrack(enriched)) {
+                                                    picked.add(enriched)
+                                                }
+                                            }
+                                        }
+                                        picked
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Exception) {
+                                        emptyList()
+                                    }
+                                }
+                            }.awaitAll().flatten()
+                        }
+                    for (tr in batchTracks) {
+                        if (expanded.size >= limit) break
+                        if (seenIds.add(tr.externalId)) {
+                            expanded.add(tr)
+                        }
                     }
                 }
+                expanded
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -810,8 +1032,8 @@ class CustomCatalogProvider(
         }
 
     suspend fun fetchVkPopular(limit: Int = 25): List<ExternalCatalogTrack> {
-        val (recs, pop, mine) = fetchVkHomeBundle()
-        return (recs.ifEmpty { pop }.ifEmpty { mine }).take(limit)
+        val bundle = fetchVkHomeBundle()
+        return (bundle.recs.ifEmpty { bundle.popular }.ifEmpty { bundle.newReleases }).take(limit)
     }
 
     private suspend fun syncFetchedTracks(
@@ -1150,7 +1372,7 @@ class CustomCatalogProvider(
 
     private fun parseYandexAlbumRelease(albums: JSONArray?): Pair<Int?, Long?> {
         if (albums == null || albums.length() == 0) return null to null
-        val nonCompilations = mutableListOf<Pair<Int?, Long?>>()
+        val originals = mutableListOf<Pair<Int?, Long?>>()
         val allParsed = mutableListOf<Pair<Int?, Long?>>()
         for (i in 0 until albums.length()) {
             val alb = albums.optJSONObject(i) ?: continue
@@ -1162,11 +1384,15 @@ class CustomCatalogProvider(
             if (year == null && ms == null) continue
             val pair = year to ms
             allParsed.add(pair)
-            if (!alb.optString("type").trim().equals("compilation", ignoreCase = true)) {
-                nonCompilations.add(pair)
+            val albTitle = alb.optString("title").trim()
+            val albVersion = alb.optString("version").trim()
+            val fullAlbName = listOf(albTitle, albVersion).filter { it.isNotBlank() }.joinToString(" ")
+            val type = alb.optString("type").trim()
+            if (!WaveQualityValidator.isReissueOrCompilationAlbum(fullAlbName, type)) {
+                originals.add(pair)
             }
         }
-        val pool = nonCompilations.ifEmpty { allParsed }
+        val pool = originals.ifEmpty { allParsed }
         if (pool.isEmpty()) return null to null
         return pool.minWithOrNull(
             compareBy<Pair<Int?, Long?>>(
@@ -1283,7 +1509,7 @@ class CustomCatalogProvider(
         private const val FRESH_POOL_TTL_MS = 2L * 60 * 60 * 1_000L
         private const val DAY_MS = 24L * 3600L * 1_000L
         private const val BACKGROUND_SCAN_CAP = 200
-        private const val HOME_CACHE_FILE_NAME = "custom_home_snapshot_v1.json"
+        private const val HOME_CACHE_FILE_NAME = "custom_home_snapshot_v2.json"
 
         private val homeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val fallbackDeezerClient by lazy { DeezerReferenceClient() }
@@ -1428,7 +1654,7 @@ class CustomCatalogProvider(
                 ) {
                     for (t in source) {
                         if (out.size >= limit) break
-                        if (t.artist.isBlank() || t.title.isBlank()) continue
+                        if (!WaveQualityValidator.isRealCatalogTrack(t)) continue
                         if (!isTrackFreshForCatalog(t, maxAgeDays = maxAgeDays, trustWithoutDate = trustWithoutDate)) continue
                         val key = CustomConfigStore.buildTrackKey(t.artist, t.title)
                         if (key.isNotBlank() && seen.add(key)) {
@@ -1677,10 +1903,16 @@ class CustomCatalogProvider(
                         .put("yandexDailyTracks", serializeTrackList(snapshot.yandexDailyTracks))
                         .put("yandexPremiereTitle", snapshot.yandexPremiereTitle)
                         .put("yandexPremiereTracks", serializeTrackList(snapshot.yandexPremiereTracks))
+                        .put("yandexDejaVuTitle", snapshot.yandexDejaVuTitle)
+                        .put("yandexDejaVuTracks", serializeTrackList(snapshot.yandexDejaVuTracks))
+                        .put("yandexArtists", serializeArtistList(snapshot.yandexArtists))
                         .put("vkChart", serializeTrackList(snapshot.vkChart))
                         .put("vkPopular", serializeTrackList(snapshot.vkPopular))
-                        .put("vkMyMusic", serializeTrackList(snapshot.vkMyMusic))
+                        .put("vkNewReleases", serializeTrackList(snapshot.vkNewReleases))
+                        .put("vkArtists", serializeArtistList(snapshot.vkArtists))
                         .put("deezerChart", serializeTrackList(snapshot.deezerChart))
+                        .put("deezerNewReleases", serializeTrackList(snapshot.deezerNewReleases))
+                        .put("deezerArtists", serializeArtistList(snapshot.deezerArtists))
                         .put("releaseRadar", serializeTrackList(snapshot.releaseRadar))
                 val tmp = File(file.parentFile, "$HOME_CACHE_FILE_NAME.tmp")
                 tmp.writeText(root.toString(), Charsets.UTF_8)
@@ -1704,14 +1936,55 @@ class CustomCatalogProvider(
                     yandexDailyTracks = parseTrackList(root.optJSONArray("yandexDailyTracks")),
                     yandexPremiereTitle = root.optString("yandexPremiereTitle", "Премьера").ifBlank { "Премьера" },
                     yandexPremiereTracks = parseTrackList(root.optJSONArray("yandexPremiereTracks")),
+                    yandexDejaVuTitle = root.optString("yandexDejaVuTitle", "Дежавю").ifBlank { "Дежавю" },
+                    yandexDejaVuTracks = parseTrackList(root.optJSONArray("yandexDejaVuTracks")),
+                    yandexArtists = parseArtistList(root.optJSONArray("yandexArtists")),
                     vkChart = parseTrackList(root.optJSONArray("vkChart")),
                     vkPopular = parseTrackList(root.optJSONArray("vkPopular")),
-                    vkMyMusic = parseTrackList(root.optJSONArray("vkMyMusic")),
+                    vkNewReleases = parseTrackList(root.optJSONArray("vkNewReleases")),
+                    vkArtists = parseArtistList(root.optJSONArray("vkArtists")),
+                    vkMyMusic = emptyList(),
                     deezerChart = parseTrackList(root.optJSONArray("deezerChart")),
+                    deezerNewReleases = parseTrackList(root.optJSONArray("deezerNewReleases")),
+                    deezerArtists = parseArtistList(root.optJSONArray("deezerArtists")),
                     releaseRadar = parseTrackList(root.optJSONArray("releaseRadar")),
                     updatedAtMs = root.optLong("updatedAtMs", 0L),
                 )
             }.getOrNull()
+        }
+
+        private fun serializeArtistList(list: List<ExternalCatalogArtist>): JSONArray =
+            JSONArray().apply {
+                list.forEach { a ->
+                    put(
+                        JSONObject()
+                            .put("src", a.source)
+                            .put("id", a.externalId)
+                            .put("n", a.name)
+                            .apply {
+                                if (!a.imageUrl.isNullOrBlank()) put("img", a.imageUrl)
+                            },
+                    )
+                }
+            }
+
+        private fun parseArtistList(arr: JSONArray?): List<ExternalCatalogArtist> {
+            if (arr == null) return emptyList()
+            return buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val name = o.optString("n").trim()
+                    if (name.isBlank()) continue
+                    add(
+                        ExternalCatalogArtist(
+                            source = o.optString("src", "yandex"),
+                            externalId = o.optString("id").trim(),
+                            name = name,
+                            imageUrl = o.optString("img").takeIf { it.isNotBlank() },
+                        ),
+                    )
+                }
+            }
         }
 
         private fun serializeTrackList(list: List<ExternalCatalogTrack>): JSONArray =

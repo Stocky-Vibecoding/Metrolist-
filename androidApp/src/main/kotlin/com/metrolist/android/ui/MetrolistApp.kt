@@ -656,7 +656,9 @@ fun MetrolistApp(
         val snackbarHostState = remember { SnackbarHostState() }
         HiddenHomeItemsSnackbar(snackbarHostState)
         UnavailableSongSnackbar(snackbarHostState)
-        YouTubeSyncSnackbar(snackbarHostState)
+        if (!customCfg.useLocalAccountOnly && Settings.shared.innerTubeCookie.isNotBlank()) {
+            YouTubeSyncSnackbar(snackbarHostState)
+        }
         LyricsTranslationSnackbar(snackbarHostState, playerViewModel.lyricsTranslationFailures)
         listenTogetherManager?.let { manager ->
             ListenTogetherGlobalEvents(manager) { snackbarHostState.showSnackbar(it) }

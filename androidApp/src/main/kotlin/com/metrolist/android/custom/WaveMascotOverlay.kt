@@ -75,14 +75,18 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import com.metrolist.android.ui.component.AdaptiveModalBottomSheet
+import com.metrolist.android.ui.component.Material3SettingsGroup
+import com.metrolist.android.ui.component.Material3SettingsItem
+import com.metrolist.shared.ui.components.ExpressiveSwitch
+import com.metrolist.shared.ui.components.rememberModalSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -142,11 +146,16 @@ import com.metrolist.shared.state.SongLikeState
 import com.metrolist.shared.ui.components.images.AsyncImage
 import com.metrolist.shared.ui.icons.MetrolistIcons
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -155,10 +164,54 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLDecoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
+
+private object WaveRoadWarmupRunner {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val _progress = MutableStateFlow(WaveWarmupProgress(done = 0, total = 0, isRunning = false))
+    val progress: StateFlow<WaveWarmupProgress> = _progress.asStateFlow()
+
+    @Volatile
+    private var job: Job? = null
+
+    fun start(
+        engine: AiWaveEngine,
+        targetCount: Int = 28,
+        onFinished: (Result<Int>) -> Unit = {},
+    ) {
+        if (job?.isActive == true) return
+        job =
+            scope.launch {
+                try {
+                    val res =
+                        engine.warmWaveForRoad(targetCount = targetCount) { p ->
+                            _progress.value = p
+                        }
+                    withContext(Dispatchers.Main) { onFinished(res) }
+                } catch (e: CancellationException) {
+                    _progress.value = WaveWarmupProgress(done = 0, total = 0, isRunning = false)
+                    throw e
+                } catch (e: Exception) {
+                    _progress.value = WaveWarmupProgress(done = 0, total = 0, isRunning = false)
+                    withContext(Dispatchers.Main) { onFinished(Result.failure(e)) }
+                } finally {
+                    job = null
+                }
+            }
+    }
+
+    fun cancel() {
+        job?.cancel()
+        job = null
+        _progress.value = WaveWarmupProgress(done = 0, total = 0, isRunning = false)
+    }
+}
 
 private const val VK_WEB_LOGIN_URL = "https://m.vk.ru/audio"
 private const val YANDEX_OAUTH_URL =
@@ -420,6 +473,8 @@ fun LastFmLoginDialog(
                             onClick = {
                                 Settings.shared.lastFmSession = ""
                                 Settings.shared.lastFmUsername = ""
+                                Settings.shared.lastFmEnabled = false
+                                Settings.shared.lastFmActivityEnabled = false
                                 Settings.shared.lastFmSessionExpired = false
                                 configStore.update { it.copy(lastFmUsername = "") }
                                 onDismiss()
@@ -941,21 +996,33 @@ fun WaveHomeScreen(
     val playbackResource by playerConnection?.currentPlaybackResource?.collectAsState(initial = null) ?: remember { mutableStateOf(null) }
     val queueTitle by playerConnection?.queueTitle?.collectAsState(initial = null) ?: remember { mutableStateOf(null) }
 
-    val isPlayingWave = queueTitle?.startsWith("Моя волна") == true
+    val isPlayingWave = queueTitle == "Моя волна" || queueTitle?.startsWith("Моя волна •") == true
     val isOutsideWave = currentSong != null && !isPlayingWave
 
     val likedIds by SongLikeState.likedSongIdsForDisplay.collectAsState(initial = SongLikeState.likedSongIds)
     val isCurrentLiked = currentSong?.id?.let { it in likedIds } == true
 
     var mascotPhrase by remember { mutableStateOf<String?>(null) }
+    var eventBubbleText by remember { mutableStateOf<String?>(null) }
     var lastPhraseSongId by remember { mutableStateOf<String?>(null) }
     var waveGenJob by remember { mutableStateOf<Job?>(null) }
     var phraseRefreshJob by remember { mutableStateOf<Job?>(null) }
     var showWaveSettingsSheet by remember { mutableStateOf(false) }
     var showSourcePickerSheet by remember { mutableStateOf(false) }
 
-    val isMascotVideoActive =
-        isScreenActive && !showWaveSettingsSheet && !showSourcePickerSheet
+    val latestMascotEvent by MascotEventPhrases.latestEvent.collectAsState()
+    val warmupProgress by WaveRoadWarmupRunner.progress.collectAsState()
+
+    val rawVideoActive = isScreenActive && !showWaveSettingsSheet && !showSourcePickerSheet
+    var isMascotVideoActive by remember { mutableStateOf(rawVideoActive) }
+    LaunchedEffect(rawVideoActive) {
+        if (!rawVideoActive) {
+            isMascotVideoActive = false
+        } else {
+            delay(260L)
+            isMascotVideoActive = true
+        }
+    }
 
     fun currentMascotMoodLabel(): String =
         listOfNotNull(
@@ -963,11 +1030,25 @@ fun WaveHomeScreen(
             cfg.waveEra.takeIf { it != WaveEra.ANY }?.label,
         ).joinToString(", ").ifBlank { cfg.waveMood.label }
 
-    LaunchedEffect(currentSong?.id) {
+    LaunchedEffect(latestMascotEvent?.id) {
+        val ev = latestMascotEvent ?: return@LaunchedEffect
+        eventBubbleText = ev.text
+        delay(6_500L)
+        if (eventBubbleText == ev.text) {
+            eventBubbleText = null
+        }
+        MascotEventPhrases.consume(ev.id)
+    }
+
+    LaunchedEffect(currentSong?.id, isPlaying) {
         val song = currentSong
         if (song == null) {
             mascotPhrase = null
             lastPhraseSongId = null
+            return@LaunchedEffect
+        }
+        // Спящий маскот (на паузе) не тратит квоту Gemini
+        if (!isPlaying) {
             return@LaunchedEffect
         }
         if (song.id == lastPhraseSongId && !mascotPhrase.isNullOrBlank()) {
@@ -977,7 +1058,7 @@ fun WaveHomeScreen(
         lastPhraseSongId = song.id
         mascotPhrase = null
         delay(650L)
-        if (currentSong?.id != song.id) return@LaunchedEffect
+        if (currentSong?.id != song.id || !isPlaying) return@LaunchedEffect
 
         val artist = song.artists.joinToString(", ") { it.name }.trim()
         val bankPhrase =
@@ -1025,6 +1106,7 @@ fun WaveHomeScreen(
                         null
                     }
                 if (currentSong?.id == song.id) {
+                    eventBubbleText = null
                     mascotPhrase = fresh ?: pickFallbackMascotPhrase(cfg.waveMood, previousPhrase)
                 }
             }
@@ -1032,30 +1114,62 @@ fun WaveHomeScreen(
 
     fun regenerateWave() {
         val conn = playerConnection ?: return
-        val excludeCurrent = setOfNotNull(currentSong?.id)
+        val startSongId = currentSong?.id
+        val startQueueTitle = conn.queueTitle.value
+        val excludeCurrent = setOfNotNull(startSongId)
+        MascotEventPhrases.emitLateNightIfApplicable()
+
+        // Подкидываем 1–2 подходящих трека под новые фильтры мгновенно, чтобы музыка
+        // начинала играть сразу, пока Gemini собирает полную пачку
+        val instantSeed = aiWaveEngine.buildFilterMatchedStarter(excludeIds = excludeCurrent, limit = 2)
+        val hasInstantSeed = instantSeed.isNotEmpty()
+        if (hasInstantSeed) {
+            conn.playQueue(
+                songs = instantSeed,
+                queueTitle = "Моя волна",
+                finite = false,
+                forceStartPlaying = true,
+            )
+        }
+        val effectiveExclude = excludeCurrent + instantSeed.mapTo(HashSet()) { it.id }
+
+        fun canApplyWaveToPlayer(): Boolean {
+            val activeTitle = conn.queueTitle.value
+            val activeSongId = conn.currentSong.value?.id
+            val stillOnStartTrack = activeTitle == startQueueTitle && activeSongId == startSongId
+            val alreadyInWave = activeTitle == "Моя волна"
+            return stillOnStartTrack || alreadyInWave
+        }
+
         waveGenJob?.cancel()
         waveGenJob =
             scope.launch {
-                var earlyStarted = false
+                var earlyStarted = hasInstantSeed
                 aiWaveEngine
                     .generateWaveSongs(
-                        backgroundLabel = false,
-                        excludeIds = excludeCurrent,
+                        backgroundLabel = hasInstantSeed,
+                        excludeIds = effectiveExclude,
                         onEarlyBatchReady = { early ->
-                            earlyStarted = true
-                            conn.playQueue(
-                                songs = early,
-                                queueTitle = "Моя волна",
-                                finite = false,
-                                forceStartPlaying = true,
-                            )
+                            if (hasInstantSeed) {
+                                if (conn.queueTitle.value == "Моя волна") {
+                                    conn.replaceUpcomingWaveQueue(early)
+                                }
+                            } else if (canApplyWaveToPlayer()) {
+                                earlyStarted = true
+                                conn.playQueue(
+                                    songs = early,
+                                    queueTitle = "Моя волна",
+                                    finite = false,
+                                    forceStartPlaying = true,
+                                )
+                            }
                         },
                     ).onSuccess { fresh ->
                         if (earlyStarted) {
-                            if (conn.queueTitle.value?.startsWith("Моя волна") == true) {
+                            if (conn.queueTitle.value == "Моя волна") {
                                 conn.replaceUpcomingWaveQueue(fresh)
                             }
-                        } else {
+                        } else if (canApplyWaveToPlayer()) {
                             conn.playQueue(
                                 songs = fresh,
                                 queueTitle = "Моя волна",
@@ -1064,7 +1178,7 @@ fun WaveHomeScreen(
                             )
                         }
                     }.onFailure { err ->
-                        if (!earlyStarted) {
+                        if (!earlyStarted && canApplyWaveToPlayer()) {
                             Toast.makeText(context, err.message ?: "Не удалось обновить волну", Toast.LENGTH_SHORT).show()
                         }
                     }
@@ -1074,6 +1188,7 @@ fun WaveHomeScreen(
     fun resumeOrStartWave() {
         val conn = playerConnection ?: return
         val excludeCurrent = setOfNotNull(currentSong?.id)
+        MascotEventPhrases.emitLateNightIfApplicable()
         val starter = aiWaveEngine.buildInstantStarterDetailed(excludeIds = excludeCurrent, limit = 40)
         if (starter.songs.isEmpty()) {
             regenerateWave()
@@ -1115,12 +1230,12 @@ fun WaveHomeScreen(
                         backgroundLabel = true,
                         excludeIds = excludeForFresh,
                         onEarlyBatchReady = { early ->
-                            if (conn.queueTitle.value?.startsWith("Моя волна") == true) {
+                            if (conn.queueTitle.value == "Моя волна") {
                                 conn.replaceUpcomingWaveQueue(early)
                             }
                         },
                     ).onSuccess { fresh ->
-                        if (conn.queueTitle.value?.startsWith("Моя волна") == true) {
+                        if (conn.queueTitle.value == "Моя волна") {
                             conn.replaceUpcomingWaveQueue(fresh)
                         }
                     }
@@ -1129,6 +1244,7 @@ fun WaveHomeScreen(
 
     fun startOrToggleWave() {
         if (currentSong != null && playerConnection != null) {
+            if (!isPlaying) MascotEventPhrases.emitLateNightIfApplicable()
             playerConnection.togglePlayPause()
             return
         }
@@ -1139,6 +1255,7 @@ fun WaveHomeScreen(
         when {
             !waveStatus.isNullOrBlank() -> waveStatus
             isGenerating -> "Подбираю волну…"
+            !eventBubbleText.isNullOrBlank() -> eventBubbleText
             isPlaying && !mascotPhrase.isNullOrBlank() -> mascotPhrase
             else -> null
         }
@@ -1323,19 +1440,34 @@ fun WaveHomeScreen(
     }
 
     if (showWaveSettingsSheet) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
+        val sheetState =
+            rememberModalSheetState(
+                initialValue = SheetValue.Hidden,
+                enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+            )
+        AdaptiveModalBottomSheet(
             onDismissRequest = { showWaveSettingsSheet = false },
             sheetState = sheetState,
         ) {
             WaveFilterSheetContent(
                 config = cfg,
                 isGenerating = isGenerating,
+                warmupProgress = warmupProgress,
                 onUpdate = { transform -> configStore.update(transform) },
                 onApplyOrRefresh = {
                     showWaveSettingsSheet = false
                     regenerateWave()
                 },
+                onStartWarmup = {
+                    WaveRoadWarmupRunner.start(aiWaveEngine, targetCount = 28) { res ->
+                        res.onSuccess { count ->
+                            Toast.makeText(context, "Прогрето в кэш: $count треков", Toast.LENGTH_SHORT).show()
+                        }.onFailure { err ->
+                            Toast.makeText(context, err.message ?: "Не удалось прогреть волну", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
+                onCancelWarmup = { WaveRoadWarmupRunner.cancel() },
             )
         }
     }
@@ -1344,8 +1476,12 @@ fun WaveHomeScreen(
         val song = currentSong!!
         val artist = song.artists.joinToString(", ") { it.name }.trim()
         val currentOverride = configStore.getTrackSourceOverride(song.id, artist, song.title)
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
+        val sheetState =
+            rememberModalSheetState(
+                initialValue = SheetValue.Hidden,
+                enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+            )
+        AdaptiveModalBottomSheet(
             onDismissRequest = { showSourcePickerSheet = false },
             sheetState = sheetState,
         ) {
@@ -1692,6 +1828,9 @@ private fun LiveMascotVideoLayer(
     }
 
     LaunchedEffect(shouldRenderVideo) {
+        if (shouldRenderVideo && exoPlayer.playbackState == Player.STATE_IDLE && exoPlayer.mediaItemCount > 0) {
+            exoPlayer.prepare()
+        }
         exoPlayer.playWhenReady = shouldRenderVideo
     }
 
@@ -1761,9 +1900,18 @@ private fun LiveMascotVideoLayer(
             }
         },
         update = { tv ->
-            textureViewRef = tv
+            if (textureViewRef !== tv) {
+                textureViewRef = tv
+                exoPlayer.setVideoTextureView(tv)
+            }
             applyCenterCropTransform(tv, videoWidth, videoHeight)
             applyKeyShader(tv)
+        },
+        onRelease = { tv ->
+            if (textureViewRef === tv) {
+                exoPlayer.clearVideoTextureView(tv)
+                textureViewRef = null
+            }
         },
         modifier = modifier.clipToBounds(),
     )
@@ -2339,8 +2487,11 @@ private fun NativeSourceBadge(
 private fun WaveFilterSheetContent(
     config: CustomAppConfig,
     isGenerating: Boolean,
+    warmupProgress: WaveWarmupProgress,
     onUpdate: ((CustomAppConfig) -> CustomAppConfig) -> Unit,
     onApplyOrRefresh: () -> Unit,
+    onStartWarmup: () -> Unit,
+    onCancelWarmup: () -> Unit,
 ) {
     val hasCustomFilters =
         config.waveCharacter != WaveCharacter.DEFAULT ||
@@ -2358,7 +2509,9 @@ private fun WaveFilterSheetContent(
                 }
             WaveEra.FRESH -> "Релизы не старше 1 года с кросс-проверкой даты выхода"
             WaveEra.MODERN -> "Релизы последних 5 лет с отсевом старых хитов"
-            else -> null
+            WaveEra.Y2000S -> "Классика 2000–2009 годов с проверкой даты выхода"
+            WaveEra.Y90S -> "Золотые 1990–1999 годы с проверкой даты выхода"
+            WaveEra.RETRO -> "Ретро до 2000 года с проверкой даты выхода"
         }
 
     Column(
@@ -2459,6 +2612,57 @@ private fun WaveFilterSheetContent(
             }
         }
 
+        HorizontalDivider()
+
+        if (warmupProgress.isRunning) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "Прогрев в дорогу: ${warmupProgress.done}/${warmupProgress.total}",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    TextButton(onClick = onCancelWarmup) {
+                        Text("Отмена")
+                    }
+                }
+                val fraction =
+                    if (warmupProgress.total > 0) {
+                        (warmupProgress.done.toFloat() / warmupProgress.total.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
+                LinearProgressIndicator(
+                    progress = { fraction },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (warmupProgress.currentTitle.isNotBlank()) {
+                    Text(
+                        text = warmupProgress.currentTitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        } else {
+            OutlinedButton(
+                enabled = !isGenerating,
+                onClick = onStartWarmup,
+                modifier = Modifier.fillMaxWidth().height(46.dp),
+            ) {
+                Icon(MetrolistIcons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Прогреть волну в дорогу (28 треков)")
+            }
+        }
+
         Spacer(modifier = Modifier.height(16.dp))
     }
 }
@@ -2470,6 +2674,45 @@ private fun FilterGroupTitle(text: String) {
         style = MaterialTheme.typography.labelLarge,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
+}
+
+@Composable
+private fun customSwitchItem(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    description: String? = null,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+): Material3SettingsItem =
+    Material3SettingsItem(
+        icon = icon,
+        title = { Text(title) },
+        description = description?.let { text -> { Text(text) } },
+        trailingContent = {
+            ExpressiveSwitch(
+                checked = checked,
+                onCheckedChange = null,
+                modifier = Modifier.clearAndSetSemantics { },
+            )
+        },
+        checked = checked,
+        onClick = { onCheckedChange(!checked) },
+    )
+
+@Composable
+private fun ValuePillBadge(text: String) {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+        )
+    }
 }
 
 @Composable
@@ -2491,11 +2734,19 @@ fun CustomEngineSettingsContent(
     val scope = rememberCoroutineScope()
     val cfg by configStore.config.collectAsState()
     val activeModel by geminiClient.activeModel.collectAsState()
+    val geminiUsage by GeminiUsageTracker.usage.collectAsState()
+    val warmupProgress by WaveRoadWarmupRunner.progress.collectAsState()
     val resolverLogs by ResolverDiagnostics.logs.collectAsState()
     val cacheStats by CustomMediaCacheManager.stats.collectAsState()
     val smartLoudnessEnabled by SmartLoudnessController.enabled.collectAsState()
     val likedIds by SongLikeState.likedSongIdsForDisplay.collectAsState(initial = SongLikeState.likedSongIds)
     val catalogProvider = remember(configStore) { CustomCatalogProvider(configStore) }
+
+    var autoBackups by remember { mutableStateOf<List<AutoBackupInfo>>(emptyList()) }
+
+    LaunchedEffect(Unit) {
+        autoBackups = withContext(Dispatchers.IO) { CustomAutoBackupManager.listBackups(context) }
+    }
 
     DisposableEffect(context) {
         CustomAuthWebViewHelper.registerContext(context)
@@ -2508,8 +2759,12 @@ fun CustomEngineSettingsContent(
     var geminiKeyInput by remember(cfg.geminiApiKey) { mutableStateOf(cfg.geminiApiKey) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var isCheckingApis by remember { mutableStateOf(false) }
-    var showLogs by remember { mutableStateOf(false) }
-    var showManualTokens by remember { mutableStateOf(false) }
+
+    var showGeminiSheet by remember { mutableStateOf(false) }
+    var showManualTokensDialog by remember { mutableStateOf(false) }
+    var showImportSheet by remember { mutableStateOf(false) }
+    var showLogsSheet by remember { mutableStateOf(false) }
+    var showCleanupSheet by remember { mutableStateOf(false) }
     var showLastFmDialog by remember { mutableStateOf(false) }
     var activeOAuthProvider by remember { mutableStateOf<OAuthProvider?>(null) }
 
@@ -2522,6 +2777,8 @@ fun CustomEngineSettingsContent(
         Settings.shared.lastFmSession.isNotBlank() ||
             Settings.shared.lastFmUsername.isNotBlank() ||
             cfg.lastFmUsername.isNotBlank()
+    val lastFmDisplayUser =
+        cfg.lastFmUsername.ifBlank { Settings.shared.lastFmUsername }.trim()
 
     fun persistInputs() {
         val cleanYandex = CustomAuthWebViewHelper.extractOrCleanToken(yandexInput) ?: yandexInput.trim()
@@ -2672,521 +2929,993 @@ fun CustomEngineSettingsContent(
             }
         }
 
+    val vkStatusLabel =
+        when {
+            vkInput.isBlank() -> "Не подключён"
+            VkWebSession.isCookieSession(vkInput) -> "Подключён (веб-сессия)"
+            else -> "Старый токен — нажми для обновления"
+        }
+    val yandexStatusLabel =
+        if (yandexInput.isNotBlank()) "Подключён" else "Не подключён"
+    val geminiRequestsToday = geminiUsage.sumOf { it.requestsToday }
+    val geminiStatusLabel =
+        if (geminiKeyInput.isBlank()) {
+            "Ключ не указан"
+        } else {
+            val modelShort =
+                (activeModel ?: cfg.geminiModelMode)
+                    .removePrefix("gemini-")
+                    .removePrefix("gemma-")
+            "$modelShort • $geminiRequestsToday запр. сегодня"
+        }
+    val mutedCount = cfg.artistReputation.values.count { it.isAutoMuted }
+    val overridesCount = cfg.trackSourceOverrides.keys.count { !it.startsWith("id::") }
+    val savedLikesCount = maxOf(cfg.likedTracksBackup.size, likedIds.size)
+    val topArtistsCount = cfg.localArtistStats.size
+    val hasCleanupItems =
+        cfg.dislikedTracks.isNotEmpty() ||
+            mutedCount > 0 ||
+            cfg.trackSourceOverrides.isNotEmpty() ||
+            cfg.blacklistedVkAudioIds.isNotEmpty()
+    val latestAutoBackup = autoBackups.firstOrNull()
+
     Column(
         modifier =
             Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(top = 8.dp, bottom = 24.dp + bottomPadding),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         if (showTitleHeader) {
             Text(
                 text = "Источники и ИИ-движок",
-                style = MaterialTheme.typography.titleMedium,
+                style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
             )
-        }
-
-        SettingSwitchRow(
-            title = "Гибридный резолвер (Deezer / Яндекс / VK / YTM)",
-            checked = cfg.hybridResolverEnabled,
-            onCheckedChange = { v -> configStore.update { it.copy(hybridResolverEnabled = v) } },
-        )
-        SettingSwitchRow(
-            title = "Антицензура РФ (Explicit и обрезанные → VK)",
-            checked = cfg.preferVkForExplicit,
-            onCheckedChange = { v -> configStore.update { it.copy(preferVkForExplicit = v) } },
-        )
-        SettingSwitchRow(
-            title = "Умная нормализация (подтяжка тихих + антиклип)",
-            checked = smartLoudnessEnabled,
-            onCheckedChange = { v -> SmartLoudnessController.setEnabled(context, v) },
-        )
-        SettingSwitchRow(
-            title = "Кэш 4 ГБ (FIFO) и защищённый кэш лайков",
-            checked = cfg.cacheWaveAndDownloadLikes,
-            onCheckedChange = { v -> configStore.update { it.copy(cacheWaveAndDownloadLikes = v) } },
-        )
-        SettingSwitchRow(
-            title = "Анимированный маскот на экране «Волны»",
-            checked = cfg.mascotEnabled,
-            onCheckedChange = { v -> configStore.update { it.copy(mascotEnabled = v) } },
-        )
-        SettingSwitchRow(
-            title = "Открывать вкладку «Волна» при старте",
-            checked = cfg.useWaveAsHome,
-            onCheckedChange = { v -> configStore.update { it.copy(useWaveAsHome = v) } },
-        )
-
-        FilterGroupTitle("Треков в ИИ-плейлисте: ${cfg.aiPlaylistSize}")
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf(10, 25, 50, 100).forEach { size ->
-                FilterChip(
-                    selected = cfg.aiPlaylistSize == size,
-                    onClick = { configStore.update { it.copy(aiPlaylistSize = size) } },
-                    label = { Text("$size", maxLines = 1) },
-                )
-            }
-        }
-
-        HorizontalDivider()
-
-        FilterGroupTitle("Вход в сервисы")
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(
-                onClick = { activeOAuthProvider = OAuthProvider.VK },
-            ) {
-                Text(if (vkInput.isBlank()) "Войти в ВК" else "Обновить ВК")
-            }
-            Button(
-                onClick = { activeOAuthProvider = OAuthProvider.YANDEX },
-            ) {
-                Text(if (yandexInput.isBlank()) "Войти в Яндекс" else "Обновить Яндекс")
-            }
-            if (onOpenYouTubeLogin != null) {
-                Button(
-                    onClick = onOpenYouTubeLogin,
-                ) {
-                    Text(if (isYouTubeLoggedIn) "Обновить YouTube" else "Войти в YouTube")
-                }
-            }
-            Button(
-                onClick = { showLastFmDialog = true },
-            ) {
-                Text(if (lastFmConnected) "Обновить Last.fm" else "Войти в Last.fm")
-            }
-            OutlinedButton(
-                onClick = { showManualTokens = !showManualTokens },
-            ) {
-                Text(if (showManualTokens) "Скрыть токены" else "Вручную")
-            }
-        }
-        val vkStatusLabel =
-            when {
-                vkInput.isBlank() -> "нет"
-                VkWebSession.isCookieSession(vkInput) -> "подключён (веб)"
-                else -> "старый токен (обнови)"
-            }
-        Text(
-            text =
-                "ВК: $vkStatusLabel • " +
-                    "Яндекс: ${if (yandexInput.isNotBlank()) "подключён" else "нет"} • " +
-                    "YouTube: ${if (isYouTubeLoggedIn) "подключён" else "нет"} • " +
-                    "Last.fm: ${if (lastFmConnected) "подключён" else "нет"}",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-
-        if (showManualTokens) {
-            OutlinedTextField(
-                value = yandexInput,
-                onValueChange = { yandexInput = it },
-                label = { Text("Токен Яндекс.Музыки") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedTextField(
-                value = vkInput,
-                onValueChange = { vkInput = it },
-                label = { Text("Сессия / токен ВК (vkcookie::... или access_token)") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-
-        HorizontalDivider()
-
-        FilterGroupTitle("Gemini API (для «Моей волны» и подборок)")
-        OutlinedTextField(
-            value = geminiKeyInput,
-            onValueChange = { geminiKeyInput = it },
-            label = { Text("Gemini API Key (AI Studio)") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            OutlinedButton(
-                onClick = {
-                    runCatching {
-                        context.startActivity(
-                            Intent(Intent.ACTION_VIEW, Uri.parse(GEMINI_AI_STUDIO_URL))
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                        )
-                    }.onFailure {
-                        Toast.makeText(context, "Не удалось открыть браузер", Toast.LENGTH_SHORT).show()
-                    }
-                },
-            ) {
-                Text("Открыть AI Studio")
-            }
-            OutlinedButton(
-                onClick = {
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
-                    if (clip.isNotBlank()) {
-                        geminiKeyInput = clip
-                        configStore.update { it.copy(geminiApiKey = clip) }
-                        statusMessage = "Gemini API ключ вставлен и сохранён"
-                    } else {
-                        Toast.makeText(context, "Буфер обмена пуст", Toast.LENGTH_SHORT).show()
-                    }
-                },
-            ) {
-                Text("Вставить")
-            }
-        }
-
-        FilterGroupTitle("Режим моделей Gemini (автопереключение при 429/503)")
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            FilterChip(
-                selected = cfg.geminiModelMode == CustomAppConfig.MODEL_MODE_AUTO,
-                onClick = { configStore.update { it.copy(geminiModelMode = CustomAppConfig.MODEL_MODE_AUTO) } },
-                label = { Text("AUTO (каскад)", maxLines = 1) },
-            )
-            GeminiClient.DEFAULT_MODELS.forEach { modelName ->
-                FilterChip(
-                    selected = cfg.geminiModelMode == modelName,
-                    onClick = { configStore.update { it.copy(geminiModelMode = modelName) } },
-                    label = { Text(modelName.removePrefix("gemini-").removePrefix("gemma-"), maxLines = 1) },
-                )
-            }
-        }
-        if (!activeModel.isNullOrBlank()) {
-            Text(
-                text = "Активная модель: $activeModel",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.primary,
-            )
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            OutlinedButton(
-                enabled = !isCheckingApis,
-                onClick = {
-                    persistInputs()
-                    isCheckingApis = true
-                    statusMessage = "Проверяю Яндекс, VK и Gemini…"
-                    scope.launch {
-                        try {
-                            val report =
-                                coroutineScope {
-                                    val yandexTask =
-                                        async {
-                                            val token = yandexInput.trim()
-                                            if (token.isBlank()) {
-                                                "Я.Музыка: не указан"
-                                            } else {
-                                                when (yandexProvider.checkPlusStatus(token)) {
-                                                    YandexPlusStatus.ACTIVE -> "Я.Музыка: OK (Плюс активен)"
-                                                    YandexPlusStatus.NO_PLUS -> "Я.Музыка: нет Плюса (идёт на VK/YTM)"
-                                                    YandexPlusStatus.INVALID_TOKEN -> "Я.Музыка: невалидный токен"
-                                                    YandexPlusStatus.NO_TOKEN -> "Я.Музыка: не указан"
-                                                    YandexPlusStatus.UNKNOWN -> "Я.Музыка: ошибка сети"
-                                                }
-                                            }
-                                        }
-                                    val vkTask =
-                                        async {
-                                            val token = vkInput.trim()
-                                            if (token.isBlank()) {
-                                                "VK: не указан"
-                                            } else {
-                                                vkProvider.checkTokenDetailed(token).fold(
-                                                    onSuccess = { "VK: $it" },
-                                                    onFailure = { "VK: ${it.message ?: "ошибка"}" },
-                                                )
-                                            }
-                                        }
-                                    val geminiTask =
-                                        async {
-                                            val key = geminiKeyInput.trim()
-                                            if (key.isBlank()) {
-                                                "Gemini: не указан"
-                                            } else {
-                                                geminiClient.testConnection(key).fold(
-                                                    onSuccess = { "Gemini: OK ($it)" },
-                                                    onFailure = { "Gemini: ${it.message ?: "ошибка"}" },
-                                                )
-                                            }
-                                        }
-                                    listOf(yandexTask.await(), vkTask.await(), geminiTask.await()).joinToString("\n")
-                                }
-                            statusMessage = report
-                        } finally {
-                            isCheckingApis = false
-                        }
-                    }
-                },
-                modifier = Modifier.weight(1f),
-            ) {
-                Text(if (isCheckingApis) "Проверяю…" else "Проверить все API")
-            }
-
-            Button(
-                onClick = {
-                    persistInputs()
-                    statusMessage = "Ключи и настройки сохранены"
-                },
-                modifier = Modifier.weight(1f),
-            ) {
-                Text("Сохранить")
-            }
         }
 
         if (!statusMessage.isNullOrBlank()) {
             Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                modifier = Modifier.fillMaxWidth(),
+                onClick = { statusMessage = null },
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
             ) {
                 Text(
                     text = statusMessage.orEmpty(),
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(12.dp),
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                 )
             }
         }
 
-        HorizontalDivider()
-
-        FilterGroupTitle("Ручной импорт лайков в Библиотеку")
-        Text(
-            text = "Вкус сканируется в фоне автоматически. Выбери, сколько лайков добавить прямо в «Мне нравится»:",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        // 1. Сервисы и ключи
+        Material3SettingsGroup(
+            title = "Сервисы и ключи",
+            items =
+                buildList {
+                    add(
+                        Material3SettingsItem(
+                            icon = MetrolistIcons.Outlined.MusicNote,
+                            title = { Text("Яндекс.Музыка") },
+                            description = { Text(yandexStatusLabel) },
+                            trailingContent = { ValuePillBadge(if (yandexInput.isBlank()) "Войти" else "Обновить") },
+                            onClick = { activeOAuthProvider = OAuthProvider.YANDEX },
+                        ),
+                    )
+                    add(
+                        Material3SettingsItem(
+                            icon = MetrolistIcons.Outlined.Language,
+                            title = { Text("ВКонтакте") },
+                            description = { Text(vkStatusLabel) },
+                            trailingContent = { ValuePillBadge(if (vkInput.isBlank()) "Войти" else "Обновить") },
+                            onClick = { activeOAuthProvider = OAuthProvider.VK },
+                        ),
+                    )
+                    if (onOpenYouTubeLogin != null) {
+                        add(
+                            Material3SettingsItem(
+                                icon = MetrolistIcons.Outlined.PlayArrow,
+                                title = { Text("YouTube Music") },
+                                description = { Text(if (isYouTubeLoggedIn) "Подключён" else "Локальный режим (без входа)") },
+                                trailingContent = { ValuePillBadge(if (isYouTubeLoggedIn) "Обновить" else "Войти") },
+                                onClick = onOpenYouTubeLogin,
+                            ),
+                        )
+                    }
+                    add(
+                        Material3SettingsItem(
+                            icon = MetrolistIcons.Outlined.BarChart,
+                            title = { Text("Last.fm") },
+                            description = {
+                                Text(
+                                    if (lastFmConnected) {
+                                        if (lastFmDisplayUser.isNotBlank()) "Подключён ($lastFmDisplayUser)" else "Подключён"
+                                    } else {
+                                        "Скробблинг и граф похожих артистов"
+                                    },
+                                )
+                            },
+                            trailingContent = { ValuePillBadge(if (lastFmConnected) "Настроить" else "Войти") },
+                            onClick = { showLastFmDialog = true },
+                        ),
+                    )
+                    add(
+                        Material3SettingsItem(
+                            icon = MetrolistIcons.Outlined.AutoAwesome,
+                            title = { Text("Gemini API и квоты") },
+                            description = { Text(geminiStatusLabel) },
+                            trailingContent = { ValuePillBadge(if (geminiKeyInput.isBlank()) "Указать" else "Открыть") },
+                            onClick = { showGeminiSheet = true },
+                        ),
+                    )
+                    add(
+                        Material3SettingsItem(
+                            icon = MetrolistIcons.Outlined.Tune,
+                            title = { Text("Ввести токены вручную") },
+                            description = { Text("Прямая вставка токена Яндекса или веб-сессии ВК") },
+                            onClick = { showManualTokensDialog = true },
+                        ),
+                    )
+                    add(
+                        Material3SettingsItem(
+                            icon = MetrolistIcons.Outlined.Security,
+                            title = { Text(if (isCheckingApis) "Проверяю API…" else "Проверить все API") },
+                            description = { Text("Тест подключения Яндекс.Музыки, VK и Gemini") },
+                            enabled = !isCheckingApis,
+                            onClick = {
+                                persistInputs()
+                                isCheckingApis = true
+                                statusMessage = "Проверяю Яндекс, VK и Gemini…"
+                                scope.launch {
+                                    try {
+                                        val report =
+                                            coroutineScope {
+                                                val yandexTask =
+                                                    async {
+                                                        val token = yandexInput.trim()
+                                                        if (token.isBlank()) {
+                                                            "Я.Музыка: не указан"
+                                                        } else {
+                                                            when (yandexProvider.checkPlusStatus(token)) {
+                                                                YandexPlusStatus.ACTIVE -> "Я.Музыка: OK (Плюс активен)"
+                                                                YandexPlusStatus.NO_PLUS -> "Я.Музыка: нет Плюса (идёт на VK/YTM)"
+                                                                YandexPlusStatus.INVALID_TOKEN -> "Я.Музыка: невалидный токен"
+                                                                YandexPlusStatus.NO_TOKEN -> "Я.Музыка: не указан"
+                                                                YandexPlusStatus.UNKNOWN -> "Я.Музыка: ошибка сети"
+                                                            }
+                                                        }
+                                                    }
+                                                val vkTask =
+                                                    async {
+                                                        val token = vkInput.trim()
+                                                        if (token.isBlank()) {
+                                                            "VK: не указан"
+                                                        } else {
+                                                            vkProvider.checkTokenDetailed(token).fold(
+                                                                onSuccess = { "VK: $it" },
+                                                                onFailure = { "VK: ${it.message ?: "ошибка"}" },
+                                                            )
+                                                        }
+                                                    }
+                                                val geminiTask =
+                                                    async {
+                                                        val key = geminiKeyInput.trim()
+                                                        if (key.isBlank()) {
+                                                            "Gemini: не указан"
+                                                        } else {
+                                                            geminiClient.testConnection(key).fold(
+                                                                onSuccess = { "Gemini: OK ($it)" },
+                                                                onFailure = { "Gemini: ${it.message ?: "ошибка"}" },
+                                                            )
+                                                        }
+                                                    }
+                                                listOf(yandexTask.await(), vkTask.await(), geminiTask.await()).joinToString("\n")
+                                            }
+                                        statusMessage = report
+                                    } finally {
+                                        isCheckingApis = false
+                                    }
+                                }
+                            },
+                        ),
+                    )
+                },
         )
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf(100 to "100", 300 to "300", 500 to "500", 0 to "Все").forEach { (limit, label) ->
-                FilterChip(
-                    selected = importSyncLimit == limit,
-                    enabled = !isImporting,
-                    onClick = { importSyncLimit = limit },
-                    label = { Text(label, maxLines = 1) },
-                )
-            }
-        }
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(
-                enabled = !isImporting,
-                onClick = {
-                    launchLibraryImport("Запускаю импорт из Я.Музыки…") { limit, progress ->
-                        catalogProvider.importYandexLikes(limit, progress)
+
+        // 2. Волна и звук
+        Material3SettingsGroup(
+            title = "Волна и звук",
+            items =
+                buildList {
+                    add(
+                        customSwitchItem(
+                            icon = MetrolistIcons.Outlined.AutoAwesome,
+                            title = "Гибридный резолвер",
+                            description = "Deezer-эталон • Я.Музыка 320 • VK • YouTube Music",
+                            checked = cfg.hybridResolverEnabled,
+                            onCheckedChange = { v -> configStore.update { it.copy(hybridResolverEnabled = v) } },
+                        ),
+                    )
+                    add(
+                        customSwitchItem(
+                            icon = MetrolistIcons.Outlined.Security,
+                            title = "Антицензура РФ → VK",
+                            description = "Удалённые, обрезанные и запиканные треки подтягиваются из VK",
+                            checked = cfg.preferVkForExplicit,
+                            onCheckedChange = { v -> configStore.update { it.copy(preferVkForExplicit = v) } },
+                        ),
+                    )
+                    add(
+                        customSwitchItem(
+                            icon = MetrolistIcons.Outlined.Equalizer,
+                            title = "Умная нормализация",
+                            description = "Выравнивание громкости между сервисами + антиклип",
+                            checked = smartLoudnessEnabled,
+                            onCheckedChange = { v -> SmartLoudnessController.setEnabled(context, v) },
+                        ),
+                    )
+                    add(
+                        customSwitchItem(
+                            icon = MetrolistIcons.Rounded.Shuffle,
+                            title = "Кроссфейд в «Моей волне»",
+                            description = "Плавный перехлёст треков в потоке Волны",
+                            checked = cfg.waveCrossfadeEnabled,
+                            onCheckedChange = { v -> configStore.update { it.copy(waveCrossfadeEnabled = v) } },
+                        ),
+                    )
+                    if (cfg.waveCrossfadeEnabled) {
+                        add(
+                            Material3SettingsItem(
+                                icon = MetrolistIcons.Outlined.Tune,
+                                title = { Text("Длительность кроссфейда") },
+                                description = { Text("Нажми, чтобы переключить (2 / 3 / 4 сек)") },
+                                trailingContent = { ValuePillBadge("${cfg.waveCrossfadeDurationSec} с") },
+                                onClick = {
+                                    val next =
+                                        when (cfg.waveCrossfadeDurationSec) {
+                                            2 -> 3
+                                            3 -> 4
+                                            else -> 2
+                                        }
+                                    configStore.update { it.copy(waveCrossfadeDurationSec = next) }
+                                },
+                            ),
+                        )
+                    }
+                    add(
+                        Material3SettingsItem(
+                            icon = MetrolistIcons.Outlined.MusicNote,
+                            title = { Text("Размер ИИ-плейлиста") },
+                            description = { Text("Нажми, чтобы сменить объём подборок из поиска") },
+                            trailingContent = { ValuePillBadge("${cfg.aiPlaylistSize} треков") },
+                            onClick = {
+                                val sizes = listOf(10, 25, 50, 100)
+                                val idx = sizes.indexOf(cfg.aiPlaylistSize)
+                                val next = sizes[(idx + 1) % sizes.size]
+                                configStore.update { it.copy(aiPlaylistSize = next) }
+                            },
+                        ),
+                    )
+                    add(
+                        customSwitchItem(
+                            icon = MetrolistIcons.Outlined.PlayArrow,
+                            title = "Анимированный маскот",
+                            description = "Отображать маскота и реакции на экране «Волны»",
+                            checked = cfg.mascotEnabled,
+                            onCheckedChange = { v -> configStore.update { it.copy(mascotEnabled = v) } },
+                        ),
+                    )
+                    add(
+                        customSwitchItem(
+                            icon = MetrolistIcons.Outlined.Settings,
+                            title = "Открывать «Волну» при старте",
+                            description = "Запускать приложение сразу на вкладке «Волна»",
+                            checked = cfg.useWaveAsHome,
+                            onCheckedChange = { v -> configStore.update { it.copy(useWaveAsHome = v) } },
+                        ),
+                    )
+                },
+        )
+
+        // 3. Кэш 4 ГБ и офлайн
+        Material3SettingsGroup(
+            title = "Кэш 4 ГБ и офлайн",
+            items =
+                buildList {
+                    add(
+                        customSwitchItem(
+                            icon = MetrolistIcons.Outlined.Storage,
+                            title = "Кэш 4 ГБ (FIFO) и защита лайков",
+                            description =
+                                "Волна: ${CustomMediaCacheManager.formatSize(cacheStats.waveCacheBytes)} / 4 ГБ (${cacheStats.waveCacheCount}) • " +
+                                    "Лайки: ${CustomMediaCacheManager.formatSize(cacheStats.likedDownloadsBytes)} (${cacheStats.likedDownloadsCount})",
+                            checked = cfg.cacheWaveAndDownloadLikes,
+                            onCheckedChange = { v -> configStore.update { it.copy(cacheWaveAndDownloadLikes = v) } },
+                        ),
+                    )
+                    add(
+                        Material3SettingsItem(
+                            icon = MetrolistIcons.Outlined.Download,
+                            title = {
+                                Text(
+                                    if (warmupProgress.isRunning) {
+                                        "Прогрев в дорогу: ${warmupProgress.done}/${warmupProgress.total}"
+                                    } else {
+                                        "Прогреть волну в дорогу"
+                                    },
+                                )
+                            },
+                            description = {
+                                Text(
+                                    if (warmupProgress.isRunning) {
+                                        warmupProgress.currentTitle.ifBlank { "Загружаю треки в кэш…" }
+                                    } else {
+                                        "Скачать 28 треков под текущие фильтры в кэш 4 ГБ"
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                            trailingContent = {
+                                ValuePillBadge(if (warmupProgress.isRunning) "Стоп" else "28 треков")
+                            },
+                            onClick = {
+                                if (warmupProgress.isRunning) {
+                                    WaveRoadWarmupRunner.cancel()
+                                    statusMessage = "Прогрев волны остановлен"
+                                } else {
+                                    val engine = AiWaveEngine.sharedInstance
+                                    if (engine == null) {
+                                        statusMessage = "Движок волны ещё не готов"
+                                    } else {
+                                        statusMessage = "Запускаю прогрев волны в дорогу (28 треков)…"
+                                        WaveRoadWarmupRunner.start(engine, targetCount = 28) { res ->
+                                            statusMessage =
+                                                res.fold(
+                                                    onSuccess = { count -> "Волна прогрета в кэш: $count треков" },
+                                                    onFailure = { err -> "Ошибка прогрева: ${err.message}" },
+                                                )
+                                        }
+                                    }
+                                }
+                            },
+                        ),
+                    )
+                    if (cacheStats.waveCacheCount > 0) {
+                        add(
+                            Material3SettingsItem(
+                                icon = MetrolistIcons.Outlined.Storage,
+                                title = { Text("Очистить кэш волны") },
+                                description = {
+                                    Text("${CustomMediaCacheManager.formatSize(cacheStats.waveCacheBytes)} (${cacheStats.waveCacheCount} треков)")
+                                },
+                                onClick = {
+                                    CustomMediaCacheManager.clearWaveCache()
+                                    statusMessage = "Кэш 4 ГБ очищен"
+                                },
+                            ),
+                        )
+                    }
+                    if (cacheStats.likedDownloadsCount > 0) {
+                        add(
+                            Material3SettingsItem(
+                                icon = MetrolistIcons.Outlined.FavoriteBorder,
+                                title = { Text("Очистить защищённые лайки") },
+                                description = {
+                                    Text("${CustomMediaCacheManager.formatSize(cacheStats.likedDownloadsBytes)} (${cacheStats.likedDownloadsCount} треков)")
+                                },
+                                onClick = {
+                                    CustomMediaCacheManager.clearLikedDownloads()
+                                    statusMessage = "Защищённый кэш лайков очищен"
+                                },
+                            ),
+                        )
                     }
                 },
-            ) {
-                Text("Я.Музыка")
-            }
-            OutlinedButton(
-                enabled = !isImporting,
-                onClick = {
-                    launchLibraryImport("Запускаю импорт из VK…") { limit, progress ->
-                        catalogProvider.importVkAudios(limit, progress)
+        )
+
+        // 4. Память вкуса и диагностика
+        Material3SettingsGroup(
+            title = "Память вкуса и диагностика",
+            items =
+                buildList {
+                    add(
+                        Material3SettingsItem(
+                            icon = MetrolistIcons.Outlined.Download,
+                            title = { Text("Импорт лайков в Библиотеку") },
+                            description = {
+                                Text("Лайков: $savedLikesCount • Топ артистов: $topArtistsCount • Скан вкуса: ${cfg.externalTasteProfile.size}")
+                            },
+                            trailingContent = { ValuePillBadge(if (isImporting) "Идёт…" else "Открыть") },
+                            onClick = { showImportSheet = true },
+                        ),
+                    )
+                    add(
+                        Material3SettingsItem(
+                            icon = MetrolistIcons.Outlined.Info,
+                            title = { Text("Лог резолвера") },
+                            description = { Text("Последние треки, источники, битрейт и обход цензуры") },
+                            trailingContent = { ValuePillBadge("${resolverLogs.size}") },
+                            onClick = { showLogsSheet = true },
+                        ),
+                    )
+                    if (hasCleanupItems) {
+                        add(
+                            Material3SettingsItem(
+                                icon = MetrolistIcons.Outlined.Block,
+                                title = { Text("Сброс списков и источников") },
+                                description = {
+                                    Text(
+                                        "Дизлайков: ${cfg.dislikedTracks.size} • ЧС VK: ${cfg.blacklistedVkAudioIds.size} • Скрытых: $mutedCount • Источников: $overridesCount",
+                                    )
+                                },
+                                onClick = { showCleanupSheet = true },
+                            ),
+                        )
                     }
                 },
-            ) {
-                Text("VK")
+        )
+
+        // 5. Полный бэкап (.json)
+        val autoBackupDesc =
+            if (latestAutoBackup != null) {
+                val dateFmt = SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault())
+                "Последний: ${dateFmt.format(Date(latestAutoBackup.timestampMs))} • копий: ${autoBackups.size}"
+            } else {
+                "Создаётся тихо раз в 5 дней (хранятся 3 копии)"
             }
-            OutlinedButton(
-                enabled = !isImporting,
-                onClick = {
-                    launchLibraryImport("Запускаю импорт из YouTube…") { limit, progress ->
-                        catalogProvider.importYouTubeLikes(limit, progress)
+        Material3SettingsGroup(
+            title = "Бэкап профиля (.json)",
+            items =
+                buildList {
+                    add(
+                        Material3SettingsItem(
+                            icon = MetrolistIcons.Outlined.Download,
+                            title = { Text("Сохранить бэкап в файл") },
+                            description = { Text("Ключи, лайки, вкус, источники, ЧС и кэш цензуры") },
+                            onClick = {
+                                persistInputs()
+                                exportFileLauncher.launch("metrolist_backup.json")
+                            },
+                        ),
+                    )
+                    add(
+                        Material3SettingsItem(
+                            icon = MetrolistIcons.Outlined.SettingsBackupRestore,
+                            title = { Text("Загрузить бэкап из файла") },
+                            description = { Text("Восстановить настройки и лайки из .json") },
+                            onClick = {
+                                importFileLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                            },
+                        ),
+                    )
+                    add(
+                        Material3SettingsItem(
+                            icon = MetrolistIcons.Outlined.ContentCopy,
+                            title = { Text("Скопировать JSON в буфер") },
+                            description = { Text("Быстрый перенос конфигурации без файла") },
+                            onClick = {
+                                persistInputs()
+                                val likedSnapshot = SongLikeState.likedSongIds
+                                scope.launch {
+                                    val exported = withContext(Dispatchers.Default) { configStore.exportToJson(extraLikedIds = likedSnapshot) }
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("metrolist_custom_json", exported))
+                                    statusMessage = "JSON скопирован в буфер"
+                                }
+                            },
+                        ),
+                    )
+                    add(
+                        Material3SettingsItem(
+                            icon = MetrolistIcons.Outlined.SettingsBackupRestore,
+                            title = { Text("Тихий автобэкап") },
+                            description = { Text(autoBackupDesc) },
+                            trailingContent = { ValuePillBadge("Сейчас") },
+                            onClick = {
+                                persistInputs()
+                                val likedSnapshot = SongLikeState.likedSongIds
+                                scope.launch {
+                                    val created =
+                                        withContext(Dispatchers.IO) {
+                                            CustomAutoBackupManager.createBackupNow(context, configStore, likedSnapshot)
+                                        }
+                                    autoBackups = withContext(Dispatchers.IO) { CustomAutoBackupManager.listBackups(context) }
+                                    statusMessage =
+                                        if (created != null) {
+                                            "Автобэкап создан (${created.fileName})"
+                                        } else {
+                                            "Не удалось создать автобэкап"
+                                        }
+                                }
+                            },
+                        ),
+                    )
+                    if (latestAutoBackup != null) {
+                        add(
+                            Material3SettingsItem(
+                                icon = MetrolistIcons.Outlined.SettingsBackupRestore,
+                                title = { Text("Восстановить из автобэкапа") },
+                                description = { Text(latestAutoBackup.fileName) },
+                                onClick = {
+                                    scope.launch {
+                                        val raw = withContext(Dispatchers.IO) { CustomAutoBackupManager.readLatestBackup(context) }
+                                        if (raw.isNullOrBlank()) {
+                                            statusMessage = "Автобэкап не найден"
+                                            return@launch
+                                        }
+                                        configStore
+                                            .importFromJson(raw)
+                                            .onSuccess { imported ->
+                                                yandexInput = imported.yandexToken
+                                                vkInput = imported.vkToken
+                                                geminiKeyInput = imported.geminiApiKey
+                                                statusMessage = "Восстановлено из автобэкапа (${latestAutoBackup.fileName})"
+                                            }.onFailure { err ->
+                                                statusMessage = "Ошибка автобэкапа: ${err.message}"
+                                            }
+                                    }
+                                },
+                            ),
+                        )
                     }
                 },
-            ) {
-                Text("YouTube")
-            }
-            if (isImporting) {
-                OutlinedButton(
-                    onClick = {
-                        importJob?.cancel()
-                        importJob = null
-                        importProgressText = "Импорт остановлен (уже найденные треки сохранены)"
-                    },
-                ) {
-                    Text("Стоп")
-                }
-            }
-        }
-        if (!importProgressText.isNullOrBlank()) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                modifier = Modifier.fillMaxWidth(),
+        )
+    }
+
+    // Шторка настроек Gemini API, моделей и квот
+    if (showGeminiSheet) {
+        val sheetState =
+            rememberModalSheetState(
+                initialValue = SheetValue.Hidden,
+                enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+            )
+        val cooldownsSec = remember(geminiUsage, activeModel, statusMessage) { geminiClient.activeCooldownsSec() }
+        AdaptiveModalBottomSheet(
+            onDismissRequest = {
+                persistInputs()
+                showGeminiSheet = false
+            },
+            sheetState = sheetState,
+        ) {
+            Column(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
-                    text = importProgressText.orEmpty(),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(12.dp),
+                    text = "Gemini API и квоты",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
                 )
+                OutlinedTextField(
+                    value = geminiKeyInput,
+                    onValueChange = { geminiKeyInput = it },
+                    label = { Text("Gemini API Key (AI Studio)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Button(
+                        onClick = {
+                            persistInputs()
+                            statusMessage = "Gemini API ключ сохранён"
+                            showGeminiSheet = false
+                        },
+                    ) {
+                        Text("Сохранить")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+                            if (clip.isNotBlank()) {
+                                geminiKeyInput = clip
+                                configStore.update { it.copy(geminiApiKey = clip) }
+                                Toast.makeText(context, "Ключ вставлен и сохранён", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, "Буфер обмена пуст", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                    ) {
+                        Text("Вставить")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(GEMINI_AI_STUDIO_URL))
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                )
+                            }.onFailure {
+                                Toast.makeText(context, "Не удалось открыть браузер", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                    ) {
+                        Text("AI Studio")
+                    }
+                }
+
+                FilterGroupTitle("Модель (автокаскад при 429/503)")
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = cfg.geminiModelMode == CustomAppConfig.MODEL_MODE_AUTO,
+                        onClick = { configStore.update { it.copy(geminiModelMode = CustomAppConfig.MODEL_MODE_AUTO) } },
+                        label = { Text("AUTO (каскад)", maxLines = 1) },
+                    )
+                    GeminiClient.DEFAULT_MODELS.forEach { modelName ->
+                        FilterChip(
+                            selected = cfg.geminiModelMode == modelName,
+                            onClick = { configStore.update { it.copy(geminiModelMode = modelName) } },
+                            label = { Text(modelName.removePrefix("gemini-").removePrefix("gemma-"), maxLines = 1) },
+                        )
+                    }
+                }
+
+                if (geminiUsage.isNotEmpty() || cooldownsSec.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = "Сегодня (UTC): $geminiRequestsToday запр.",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                TextButton(
+                                    onClick = { GeminiUsageTracker.resetToday() },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                ) {
+                                    Text("Сбросить", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                            geminiUsage.take(5).forEach { stat ->
+                                val shortModel = stat.model.removePrefix("gemini-").removePrefix("gemma-")
+                                val r429Tag = if (stat.hits429Today > 0) " • 429: ${stat.hits429Today}" else ""
+                                Text(
+                                    text = "• $shortModel: ${stat.requestsToday} / ${stat.rpdLimit} RPD$r429Tag",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color =
+                                        if (stat.hits429Today > 0 || stat.requestsToday >= stat.rpdLimit) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                )
+                            }
+                            if (cooldownsSec.isNotEmpty()) {
+                                val cdLine =
+                                    cooldownsSec.entries.take(3).joinToString(", ") { (m, sec) ->
+                                        "${m.removePrefix("gemini-").removePrefix("gemma-")} (${sec}с)"
+                                    }
+                                Text(
+                                    text = "Кулдаун: $cdLine",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(16.dp))
             }
         }
+    }
 
-        HorizontalDivider()
-
-        FilterGroupTitle("Кэш 4 ГБ (FIFO) и защищённые лайки")
-        Text(
-            text =
-                "Очередь и волна: ${CustomMediaCacheManager.formatSize(cacheStats.waveCacheBytes)} / 4 ГБ (${cacheStats.waveCacheCount} треков)\n" +
-                    "Защищённые лайки: ${CustomMediaCacheManager.formatSize(cacheStats.likedDownloadsBytes)} (${cacheStats.likedDownloadsCount} треков)",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            OutlinedButton(
-                onClick = {
-                    CustomMediaCacheManager.clearWaveCache()
-                    statusMessage = "Кэш 4 ГБ очищен"
-                },
-            ) {
-                Text("Очистить кэш")
-            }
-            OutlinedButton(
-                onClick = {
-                    CustomMediaCacheManager.clearLikedDownloads()
-                    statusMessage = "Защищённый кэш лайков очищен"
-                },
-            ) {
-                Text("Очистить лайки")
-            }
-        }
-
-        HorizontalDivider()
-
-        val mutedCount = cfg.artistReputation.values.count { it.isAutoMuted }
-        val overridesCount = cfg.trackSourceOverrides.keys.count { !it.startsWith("id::") }
-        val savedLikesCount = maxOf(cfg.likedTracksBackup.size, likedIds.size)
-        val topArtistsCount = cfg.localArtistStats.size
-        FilterGroupTitle("Локальная память вкуса и источников")
-        Text(
-            text =
-                "Лайков: $savedLikesCount • Дизлайков: ${cfg.dislikedTracks.size} • Топ артистов: $topArtistsCount\n" +
-                    "Скан вкуса: ${cfg.externalTasteProfile.size} • ЧС файлов ВК: ${cfg.blacklistedVkAudioIds.size} • Скрытых: $mutedCount • Источников: $overridesCount",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            if (cfg.dislikedTracks.isNotEmpty()) {
-                OutlinedButton(
-                    onClick = {
-                        configStore.clearDislikedTracks()
-                        statusMessage = "Список дизлайков очищен"
-                    },
-                ) {
-                    Text("Сбросить дизлайки")
-                }
-            }
-            if (mutedCount > 0) {
-                OutlinedButton(
-                    onClick = {
-                        configStore.resetMutedArtists()
-                        statusMessage = "Скрытые артисты возвращены"
-                    },
-                ) {
-                    Text("Вернуть артистов")
-                }
-            }
-            if (cfg.trackSourceOverrides.isNotEmpty()) {
-                OutlinedButton(
-                    onClick = {
-                        configStore.clearTrackSourceOverrides()
-                        statusMessage = "Ручные источники сброшены"
-                    },
-                ) {
-                    Text("Сбросить источники")
-                }
-            }
-            if (cfg.blacklistedVkAudioIds.isNotEmpty()) {
-                OutlinedButton(
-                    onClick = {
-                        configStore.clearBlacklistedVkAudios()
-                        statusMessage = "Чёрный список файлов VK очищен"
-                    },
-                ) {
-                    Text("Очистить ЧС VK")
-                }
-            }
-            OutlinedButton(onClick = { showLogs = !showLogs }) {
-                Text(if (showLogs) "Скрыть лог" else "Лог резолвера (${resolverLogs.size})")
-            }
-        }
-
-        if (showLogs) {
+    // Диалог ручного ввода токенов
+    if (showManualTokensDialog) {
+        Dialog(onDismissRequest = { showManualTokensDialog = false }) {
             Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier.fillMaxWidth().widthIn(max = 380.dp),
             ) {
                 Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth().padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    if (resolverLogs.isEmpty()) {
-                        Text(
-                            text = "Лог пока пуст — включи любой трек",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    } else {
-                        resolverLogs.take(12).forEach { entry ->
-                            Text(
-                                text = "${entry.qualityBadge} (${entry.detail}) — ${entry.trackTitle}",
-                                style = MaterialTheme.typography.bodySmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                    Text(
+                        text = "Токены вручную",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    OutlinedTextField(
+                        value = yandexInput,
+                        onValueChange = { yandexInput = it },
+                        label = { Text("Токен Яндекс.Музыки") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = vkInput,
+                        onValueChange = { vkInput = it },
+                        label = { Text("Сессия / токен ВК") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextButton(onClick = { showManualTokensDialog = false }) {
+                            Text("Отмена")
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Button(
+                            onClick = {
+                                persistInputs()
+                                statusMessage = "Токены сохранены"
+                                showManualTokensDialog = false
+                            },
+                        ) {
+                            Text("Сохранить")
                         }
                     }
                 }
             }
         }
+    }
 
-        HorizontalDivider()
-
-        FilterGroupTitle("Полный бэкап .json (ключи, лайки, вкус, источники, ЧС)")
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(
-                onClick = {
-                    persistInputs()
-                    exportFileLauncher.launch("metrolist_backup.json")
-                },
+    // Шторка импорта лайков
+    if (showImportSheet) {
+        val sheetState =
+            rememberModalSheetState(
+                initialValue = SheetValue.Hidden,
+                enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+            )
+        AdaptiveModalBottomSheet(
+            onDismissRequest = { showImportSheet = false },
+            sheetState = sheetState,
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Icon(MetrolistIcons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Сохранить .json")
-            }
-            OutlinedButton(
-                onClick = {
-                    importFileLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
-                },
-            ) {
-                Text("Загрузить .json")
-            }
-            OutlinedButton(
-                onClick = {
-                    persistInputs()
-                    val likedSnapshot = SongLikeState.likedSongIds
-                    scope.launch {
-                        val exported = withContext(Dispatchers.Default) { configStore.exportToJson(extraLikedIds = likedSnapshot) }
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("metrolist_custom_json", exported))
-                        statusMessage = "JSON скопирован в буфер"
+                Text(
+                    text = "Импорт лайков в Библиотеку",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "Вкус сканируется автоматически. Выбери, сколько треков добавить в «Мне нравится»:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(100 to "100", 300 to "300", 500 to "500", 0 to "Все").forEach { (limit, label) ->
+                        FilterChip(
+                            selected = importSyncLimit == limit,
+                            enabled = !isImporting,
+                            onClick = { importSyncLimit = limit },
+                            label = { Text(label, maxLines = 1) },
+                        )
                     }
-                },
-            ) {
-                Icon(MetrolistIcons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("В буфер")
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        enabled = !isImporting,
+                        onClick = {
+                            launchLibraryImport("Запускаю импорт из Я.Музыки…") { limit, progress ->
+                                catalogProvider.importYandexLikes(limit, progress)
+                            }
+                        },
+                    ) { Text("Я.Музыка") }
+                    Button(
+                        enabled = !isImporting,
+                        onClick = {
+                            launchLibraryImport("Запускаю импорт из VK…") { limit, progress ->
+                                catalogProvider.importVkAudios(limit, progress)
+                            }
+                        },
+                    ) { Text("VK") }
+                    OutlinedButton(
+                        enabled = !isImporting,
+                        onClick = {
+                            launchLibraryImport("Запускаю импорт из YouTube…") { limit, progress ->
+                                catalogProvider.importYouTubeLikes(limit, progress)
+                            }
+                        },
+                    ) { Text("YouTube") }
+                    if (isImporting) {
+                        OutlinedButton(
+                            onClick = {
+                                importJob?.cancel()
+                                importJob = null
+                                importProgressText = "Импорт остановлен (найденные треки сохранены)"
+                            },
+                        ) { Text("Стоп") }
+                    }
+                }
+                if (!importProgressText.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = importProgressText.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(16.dp))
             }
         }
+    }
 
-        Spacer(modifier = Modifier.height(24.dp + bottomPadding))
+    // Шторка лога резолвера (20 записей)
+    if (showLogsSheet) {
+        val sheetState =
+            rememberModalSheetState(
+                initialValue = SheetValue.Hidden,
+                enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+            )
+        AdaptiveModalBottomSheet(
+            onDismissRequest = { showLogsSheet = false },
+            sheetState = sheetState,
+        ) {
+            Column(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "Лог резолвера (${minOf(resolverLogs.size, 20)})",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    if (resolverLogs.isNotEmpty()) {
+                        TextButton(onClick = { ResolverDiagnostics.clearLogs() }) {
+                            Text("Очистить")
+                        }
+                    }
+                }
+                if (resolverLogs.isEmpty()) {
+                    Text(
+                        text = "Лог пока пуст — включи любой трек",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    resolverLogs.take(20).forEach { entry ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                Text(
+                                    text = entry.trackTitle,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "${entry.qualityBadge} • ${entry.detail}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+            }
+        }
+    }
+
+    // Шторка сброса списков
+    if (showCleanupSheet) {
+        val sheetState =
+            rememberModalSheetState(
+                initialValue = SheetValue.Hidden,
+                enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+            )
+        AdaptiveModalBottomSheet(
+            onDismissRequest = { showCleanupSheet = false },
+            sheetState = sheetState,
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "Сброс списков и источников",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                )
+                Material3SettingsGroup(
+                    items =
+                        buildList {
+                            if (cfg.dislikedTracks.isNotEmpty()) {
+                                add(
+                                    Material3SettingsItem(
+                                        title = { Text("Сбросить дизлайки") },
+                                        description = { Text("Скрытых треков: ${cfg.dislikedTracks.size}") },
+                                        onClick = {
+                                            configStore.clearDislikedTracks()
+                                            statusMessage = "Список дизлайков очищен"
+                                            showCleanupSheet = false
+                                        },
+                                    ),
+                                )
+                            }
+                            if (mutedCount > 0) {
+                                add(
+                                    Material3SettingsItem(
+                                        title = { Text("Вернуть скрытых артистов") },
+                                        description = { Text("Автоскрытых артистов: $mutedCount") },
+                                        onClick = {
+                                            configStore.resetMutedArtists()
+                                            statusMessage = "Скрытые артисты возвращены"
+                                            showCleanupSheet = false
+                                        },
+                                    ),
+                                )
+                            }
+                            if (cfg.trackSourceOverrides.isNotEmpty()) {
+                                add(
+                                    Material3SettingsItem(
+                                        title = { Text("Сбросить ручные источники") },
+                                        description = { Text("Переопределённых треков: $overridesCount") },
+                                        onClick = {
+                                            configStore.clearTrackSourceOverrides()
+                                            statusMessage = "Ручные источники сброшены"
+                                            showCleanupSheet = false
+                                        },
+                                    ),
+                                )
+                            }
+                            if (cfg.blacklistedVkAudioIds.isNotEmpty()) {
+                                add(
+                                    Material3SettingsItem(
+                                        title = { Text("Очистить чёрный список файлов VK") },
+                                        description = { Text("Исключённых файлов: ${cfg.blacklistedVkAudioIds.size}") },
+                                        onClick = {
+                                            configStore.clearBlacklistedVkAudios()
+                                            statusMessage = "Чёрный список файлов VK очищен"
+                                            showCleanupSheet = false
+                                        },
+                                    ),
+                                )
+                            }
+                        },
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+            }
+        }
     }
 
     if (showLastFmDialog) {
@@ -3237,26 +3966,6 @@ fun CustomEngineSettingsContent(
             },
             onDismiss = { activeOAuthProvider = null },
         )
-    }
-}
-
-@Composable
-private fun SettingSwitchRow(
-    title: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.bodyMedium,
-            modifier = Modifier.weight(1f).padding(end = 12.dp),
-        )
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
 

@@ -30,6 +30,7 @@ import com.metrolist.shared.playlist.LibraryDeletionTracker
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.state.GlobalYouTubeRepository
 import com.metrolist.shared.state.PodcastLibrary
+import com.metrolist.shared.ui.components.LocalProfileBridge
 import com.metrolist.shared.youtube.logging.YtLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -375,6 +376,12 @@ class LibraryViewModel(
     ) {
         syncRetryJob?.cancel()
         syncRetryJob = null
+        if (LocalProfileBridge.localModeEnabled || Settings.shared.innerTubeCookie.isBlank()) {
+            _uiState.update { it.copy(isLoading = false, isRefreshing = false, error = false) }
+            YouTubeSyncState.succeeded("library")
+            localReloads.trySend(Unit)
+            return
+        }
         val accountKey = currentLibraryAccountKey()
         val accountChanged =
             observedAccountKey != accountKey ||

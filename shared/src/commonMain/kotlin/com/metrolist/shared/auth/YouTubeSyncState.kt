@@ -1,5 +1,7 @@
 package com.metrolist.shared.auth
 
+import com.metrolist.shared.settings.Settings
+import com.metrolist.shared.ui.components.LocalProfileBridge
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -17,6 +19,9 @@ object YouTubeSyncState {
         operation: String,
         retry: suspend () -> Unit,
     ) {
+        if (LocalProfileBridge.localModeEnabled || Settings.shared.innerTubeCookie.isBlank()) {
+            return
+        }
         pending.update { if (operation in it) it else it + (operation to Failure(operation, retry)) }
     }
 

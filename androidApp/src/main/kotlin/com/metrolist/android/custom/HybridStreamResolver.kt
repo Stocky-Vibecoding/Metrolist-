@@ -16,6 +16,7 @@ import com.metrolist.shared.youtube.playback.PlaybackNetworkState
 import com.metrolist.shared.youtube.playback.PlaybackResource
 import com.metrolist.shared.youtube.playback.StreamResolver
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -546,6 +547,33 @@ object CustomMediaCacheManager {
         }
     }
 
+    /** Последовательное скачивание одного трека в 4 ГБ FIFO-кэш (для «Прогреть волну в дорогу»). */
+    suspend fun cacheWaveTrackSuspend(
+        song: SongItem,
+        resource: PlaybackResource? = null,
+        vibeTag: String? = null,
+    ): Boolean {
+        val dir = waveCacheDir ?: return false
+        if (song.id.isBlank() || song.isLocal || song.isLive || song.isPodcast) return false
+        if (hasLocalFile(song.id)) return true
+        val safe = safeKey(song.id)
+        if (!activeDownloads.add("wave::$safe")) return false
+        return try {
+            val targetResource =
+                resource?.takeIf { isDirectlyCacheable(it) }
+                    ?: HybridStreamResolver.resolveDirectForCache(song)?.takeIf { isDirectlyCacheable(it) }
+                    ?: return false
+            val ok = downloadToDir(dir, safe, song, targetResource, vibeTag = vibeTag)
+            if (ok) {
+                trimDirToLimit(dir, MAX_WAVE_CACHE_BYTES)
+                refreshStats()
+            }
+            ok
+        } finally {
+            activeDownloads.remove("wave::$safe")
+        }
+    }
+
     /**
      * Фоновая предзагрузка текущего + 2–3 следующих треков (или 5–6 при нестабильной сети)
      * для любой очереди, чтобы музыка не обрывалась при пропадании интернета.
@@ -997,7 +1025,12 @@ object CustomMediaCacheManager {
 object LocalCensorshipAdvisor {
     private val learnedArtists = ConcurrentHashMap.newKeySet<String>()
 
-    private val knownRuCensoredArtists =
+    /**
+     * Только гарантированно заблокированные, удалённые или тотально цензурированные
+     * в Я.Музыке артисты (иноагенты, изъятые каталоги). Остальных РУ-артистов
+     * проверяем в Я.Музыке по факту (длительность, доступность, потеря Explicit).
+     */
+    private val hardCensoredRuArtists =
         setOf(
             "паша техник",
             "pasha tehnik",
@@ -1009,15 +1042,40 @@ object LocalCensorshipAdvisor {
             "оксимирон",
             "morgenshtern",
             "моргенштерн",
-            "скриптонит",
+            "ic3peak",
+            "noize mc",
+            "порнофильмы",
+            "face",
+            "кровосток",
+            "земфира",
+            "zemfira",
+            "монеточка",
+            "monetochka",
+            "би 2",
+            "bi 2",
+            "ддт",
+            "максим покровский",
+            "ногу свело",
+            "little big",
+            "алишер",
             "kizaru",
             "кизару",
+            "цинк уродов",
+            "красная плесень",
+        )
+
+    /**
+     * Русскоязычные артисты с латинским написанием (чтобы не улетали в зарубежный YTM-каскад,
+     * а сначала искались в Я.Музыке 320 kbps).
+     */
+    private val knownRuLatinArtists =
+        setOf(
+            "scriptonite",
             "big baby tape",
             "friendly thug",
             "friendly thug 52 ngg",
             "alblak",
             "alblak 52",
-            "платина",
             "og buda",
             "163onmyneck",
             "bushido zho",
@@ -1029,30 +1087,12 @@ object LocalCensorshipAdvisor {
             "gspd",
             "cmh",
             "lida",
-            "инстасамка",
             "instasamka",
-            "каспийский груз",
-            "гуф",
             "guf",
-            "ноггано",
-            "ак 47",
-            "рыночные отношения",
-            "полумягкие",
-            "слава кпсс",
-            "замай",
             "pyrokinesis",
             "atl",
             "horus",
-            "хаски",
-            "кровосток",
-            "ленинград",
-            "сектор газа",
-            "красная плесень",
             "2rbina 2rista",
-            "ic3peak",
-            "noize mc",
-            "порнофильмы",
-            "face",
             "gone fludd",
             "thrill pill",
             "lovv66",
@@ -1061,21 +1101,80 @@ object LocalCensorshipAdvisor {
             "heronwater",
             "saluki",
             "obladaet",
-            "масло черного тмина",
-            "блэк бакарди",
-            "пошлая молли",
-            "кишлак",
-            "три дня дождя",
-            "дк",
             "dk",
             "aarne",
             "villian",
             "madk1d",
             "blago white",
             "mag luzi",
-            "цинк уродов",
             "a v g",
             "avg",
+            "sqwoz bab",
+            "markul",
+            "macan",
+            "miyagi",
+            "andy panda",
+            "endspiel",
+            "basta",
+            "feduk",
+            "eldzhey",
+            "mot",
+            "jony",
+            "mzlff",
+            "kai angel",
+            "9mice",
+            "toxi",
+            "toxix",
+            "toxis",
+            "rockets",
+            "rocket",
+            "lildrughill",
+            "polyana",
+            "semee",
+            "seemee",
+            "yungway",
+            "mellowbite",
+            "104",
+            "truwer",
+            "t fest",
+            "tfest",
+            "niletto",
+            "hammali",
+            "navai",
+            "rakhim",
+            "slava marlow",
+            "dora",
+            "dead blonde",
+            "serebro",
+            "zivert",
+            "artik",
+            "asti",
+            "anna asti",
+            "mona",
+            "xolidayboy",
+            "ram",
+            "booker",
+            "st",
+            "l one",
+            "kasta",
+            "smoky mo",
+            "jah khalib",
+            "rem digga",
+            "bumble beezy",
+            "thomas mraz",
+            "jeembo",
+            "tveth",
+            "dep0",
+            "white punk",
+            "sqwore",
+            "17 seventeen",
+            "shadowraze",
+            "zxcursed",
+            "kaito shoma",
+            "kordhell",
+            "playaphonk",
+            "dvrst",
+            "interworld",
         )
 
     fun hasCyrillic(text: String): Boolean =
@@ -1108,7 +1207,8 @@ object LocalCensorshipAdvisor {
     ): Boolean {
         if (hasCyrillic(artist) || hasCyrillic(title)) return true
         if (artist.isBlank()) return false
-        return matchesArtistSet(artist, knownRuCensoredArtists) ||
+        return matchesArtistSet(artist, hardCensoredRuArtists) ||
+            matchesArtistSet(artist, knownRuLatinArtists) ||
             matchesArtistSet(artist, learnedArtists)
     }
 
@@ -1125,7 +1225,7 @@ object LocalCensorshipAdvisor {
     ): Boolean {
         if (artist.isNotBlank()) {
             if (matchesArtistSet(artist, learnedArtists)) return true
-            if (matchesArtistSet(artist, knownRuCensoredArtists)) return true
+            if (matchesArtistSet(artist, hardCensoredRuArtists)) return true
         }
         val normTitle = TrackMatcher.normalize(title)
         return normTitle.contains("uncensored") || normTitle.contains("без цензуры")
@@ -1243,7 +1343,7 @@ class HybridStreamResolver(
     /** `videoId -> (provider -> failedAtMs)` с автоматическим истечением через 5 минут. */
     private val failedProvidersByVideo = ConcurrentHashMap<String, ConcurrentHashMap<String, Long>>()
     private val preResolvedCache = ConcurrentHashMap<String, PreResolvedEntry>()
-    private val preResolvingIds = ConcurrentHashMap.newKeySet<String>()
+    private val inFlightPreResolves = ConcurrentHashMap<String, CompletableDeferred<PlaybackResource?>>()
     private val vkVariantIndexByVideo = ConcurrentHashMap<String, Int>()
     private val lastResolvedVkAudioKeyByVideo = ConcurrentHashMap<String, String>()
     private val bypassAudioCacheIds = ConcurrentHashMap.newKeySet<String>()
@@ -1630,24 +1730,32 @@ class HybridStreamResolver(
         return configStore.getTrackSourceOverride(song.id, artist, title) != TrackSourcePreference.AUTO
     }
 
-    private suspend fun preResolveInternal(song: SongItem) {
+    private suspend fun preResolveInternal(song: SongItem): PlaybackResource? {
         val videoId = song.id
-        if (videoId.isBlank()) return
-        if (CustomMediaCacheManager.hasLocalFile(videoId)) return
+        if (videoId.isBlank()) return null
+        if (CustomMediaCacheManager.hasLocalFile(videoId)) return null
         val cfg = configStore.current
-        if (!cfg.hybridResolverEnabled) return
-        if (song.isLocal || song.isUploaded || song.isPodcast || song.isLive) return
+        if (!cfg.hybridResolverEnabled) return null
+        if (song.isLocal || song.isUploaded || song.isPodcast || song.isLive) return null
+
+        val artist = (song.canonicalArtists ?: song.artists).joinToString(", ") { it.name }.trim()
+        val title = (song.canonicalTitle ?: song.title).trim()
+        val manualPref = configStore.getTrackSourceOverride(videoId = videoId, artist = artist, title = title)
+        if (manualPref == TrackSourcePreference.YTM) return null
 
         val now = System.currentTimeMillis()
-        preResolvedCache[videoId]?.takeIf { it.expiresAtMs > now }?.let { return }
-        if (!preResolvingIds.add(videoId)) return
+        preResolvedCache[videoId]
+            ?.takeIf { it.expiresAtMs > now && it.sourcePref == manualPref }
+            ?.let { return it.resource }
 
+        val newDeferred = CompletableDeferred<PlaybackResource?>()
+        val existingDeferred = inFlightPreResolves.putIfAbsent(videoId, newDeferred)
+        if (existingDeferred != null) {
+            return existingDeferred.await()
+        }
+
+        var resultResource: PlaybackResource? = null
         try {
-            val artist = (song.canonicalArtists ?: song.artists).joinToString(", ") { it.name }.trim()
-            val title = (song.canonicalTitle ?: song.title).trim()
-            val manualPref = configStore.getTrackSourceOverride(videoId = videoId, artist = artist, title = title)
-            if (manualPref == TrackSourcePreference.YTM) return
-
             // Для зарубежного трека в AUTO — прогреваем Deezer-эталон и YTM ID (если карточка dz_)
             val isForeignAuto =
                 manualPref == TrackSourcePreference.AUTO &&
@@ -1683,10 +1791,10 @@ class HybridStreamResolver(
                 if (videoId.startsWith("dz_")) {
                     resolveYouTubeFallbackId(videoId, song)
                 }
-                return
+                return null
             }
 
-            if (cfg.yandexToken.isBlank() && cfg.vkToken.isBlank()) return
+            if (cfg.yandexToken.isBlank() && cfg.vkToken.isBlank()) return null
 
             val resolved =
                 tryResolveCustom(
@@ -1709,10 +1817,13 @@ class HybridStreamResolver(
                         sourcePref = manualPref,
                         expiresAtMs = System.currentTimeMillis() + PRE_RESOLVE_TTL_MS,
                     )
+                resultResource = resolved
                 Log.d(TAG, "Pre-resolved next track: $artist - $title via ${resolved.clientName}")
             }
+            return resultResource
         } finally {
-            preResolvingIds.remove(videoId)
+            newDeferred.complete(resultResource)
+            inFlightPreResolves.remove(videoId, newDeferred)
         }
     }
 
@@ -1830,6 +1941,8 @@ class HybridStreamResolver(
             prefetchedReference != null ||
                 hasWarmBinding ||
                 isManualCustom ||
+                videoId.startsWith("vk_") ||
+                (videoId.startsWith("ym_") && hasKnownDuration) ||
                 (alreadyKnownCensored && hasKnownDuration) ||
                 (!needCensorshipDeezerCheck && hasKnownDuration)
 
@@ -1886,15 +1999,9 @@ class HybridStreamResolver(
                 }
             }
 
-        val localCensored =
-            alreadyKnownCensored ||
-                (
-                    manualPref == TrackSourcePreference.AUTO &&
-                        cfg.preferVkForExplicit &&
-                        cfg.vkToken.isNotBlank() &&
-                        reference.isExplicit &&
-                        isRuTrack
-                )
+        // Не уводим все Explicit РУ-треки в VK вслепую — Я.Музыка сначала проверит факт цензуры
+        // (удалён, урезан >=4с vs Deezer, пропал Explicit, дисклеймер или clean-версия).
+        val localCensored = alreadyKnownCensored
 
         val (baseOrder, baseReason) =
             when {
@@ -2046,6 +2153,10 @@ class HybridStreamResolver(
                 hdCoverUrl = bestCover,
             )
 
+            if (!isPreResolve && !forSystemDownload && resolved.clientName == "vk" && (localCensored || yandexCensorshipDetected)) {
+                MascotEventPhrases.emit(MascotEventType.VK_CENSORSHIP_BYPASS)
+            }
+
             return PlaybackResource(
                 videoId = videoId,
                 url = resolved.url,
@@ -2066,6 +2177,14 @@ class HybridStreamResolver(
     }
 
     private suspend fun resolveDirectForCacheInternal(song: SongItem): PlaybackResource? {
+        // Сначала делаем peek из preResolvedCache (без удаления!), чтобы не дёргать VK/Яндекс повторно
+        val now = System.currentTimeMillis()
+        preResolvedCache[song.id]
+            ?.takeIf { it.expiresAtMs > now }
+            ?.resource
+            ?.takeIf { !it.isSabr && it.url.startsWith("http") && !it.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true) }
+            ?.let { return it }
+
         val artist = (song.canonicalArtists ?: song.artists).joinToString(", ") { it.name }.trim()
         val title = (song.canonicalTitle ?: song.title).trim()
         val isForeign = !LocalCensorshipAdvisor.isRussianTrack(artist, title) && !configStore.isArtistLearnedCensored(artist)
@@ -2248,7 +2367,7 @@ class HybridStreamResolver(
         private const val TAG = "HybridResolver"
         private const val PRE_RESOLVE_TTL_MS = 12 * 60 * 1_000L
         private const val FAILED_PROVIDER_TTL_MS = 5 * 60 * 1_000L
-        private const val DEEZER_LOOKUP_TIMEOUT_MS = 2_200L
+        private const val DEEZER_LOOKUP_TIMEOUT_MS = 1_200L
 
         @Volatile
         private var activeInstance: HybridStreamResolver? = null
@@ -2353,9 +2472,8 @@ class HybridStreamResolver(
             activeInstance?.vkVariantIndexByVideo?.remove(videoId)
         }
 
-        suspend fun preResolve(song: SongItem) {
+        suspend fun preResolve(song: SongItem): PlaybackResource? =
             activeInstance?.preResolveInternal(song)
-        }
 
         suspend fun resolveDirectForCache(song: SongItem): PlaybackResource? {
             val inst = activeInstance ?: return null

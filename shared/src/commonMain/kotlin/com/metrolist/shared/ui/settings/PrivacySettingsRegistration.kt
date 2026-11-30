@@ -64,38 +64,6 @@ internal fun SettingsUiRegistryBuilder.registerPrivacySettings(host: SharedSetti
             switch("pauseListenHistory", stringResource(Res.string.pause_listen_history), checked = settings.pauseListenHistory) {
                 settings.pauseListenHistory = it
             }
-            switch(
-                id = "historyPlaylists",
-                title = stringResource(Res.string.settings_history_playlists),
-                description = stringResource(Res.string.settings_history_playlists_desc),
-                checked = settings.historyPlaylistsEnabled,
-            ) { settings.historyPlaylistsEnabled = it }
-            switch(
-                id = "queueOfflineHistory",
-                title = stringResource(Res.string.queue_youtube_history_when_offline),
-                description =
-                    stringResource(
-                        if (settings.pauseListenHistory) {
-                            Res.string.queue_youtube_history_paused_desc
-                        } else {
-                            Res.string.queue_youtube_history_when_offline_desc
-                        },
-                    ),
-                enabled = !settings.pauseListenHistory,
-                checked = settings.queueYouTubeHistoryWhenOffline,
-            ) { settings.queueYouTubeHistoryWhenOffline = it }
-            if (!settings.pauseListenHistory) {
-                inlineSlider(
-                    id = "historyDuration",
-                    title = stringResource(Res.string.history_duration),
-                    description = stringResource(Res.string.history_duration_desc),
-                    valueLabel = stringResource(Res.string.settings_seconds_value, settings.historyDuration.roundToInt()),
-                    value = settings.historyDuration,
-                    defaultValue = settings.defaultValue(settings::historyDuration),
-                    range = 5f..60f,
-                    steps = 10,
-                ) { settings.historyDuration = it.roundToInt().toFloat() }
-            }
             switch("pauseSearchHistory", stringResource(Res.string.pause_search_history), checked = settings.pauseSearchHistory) {
                 settings.pauseSearchHistory = it
             }
@@ -140,30 +108,22 @@ internal fun SettingsUiRegistryBuilder.registerPrivacySettings(host: SharedSetti
                 ) { settings.blockScreenshots = it }
             }
         }
-        group("diagnostics", stringResource(Res.string.privacy_diagnostics)) {
-            if (isCrashReportingAvailable()) {
-                switch(
-                    id = "sentry",
-                    title = stringResource(Res.string.sentry_reporting),
-                    description = stringResource(Res.string.sentry_reporting_desc),
-                    checked = settings.sentryEnabled,
-                ) {
-                    host.onSettingChanged(SettingsChangeEffect.SENTRY, it)
+        if (host.platform != SettingsPlatform.ANDROID || host.privacyDiagnosticActions.isNotEmpty()) {
+            group("diagnostics", stringResource(Res.string.privacy_diagnostics)) {
+                if (host.platform != SettingsPlatform.ANDROID) {
+                    switch(
+                        id = "diagnosticLogging",
+                        title = stringResource(Res.string.settings_diagnostic_logging),
+                        description = stringResource(Res.string.settings_diagnostic_logging_description),
+                        checked = settings.enableLogging,
+                    ) {
+                        settings.enableLogging = it
+                        host.onSettingChanged(SettingsChangeEffect.LOGGING, it)
+                    }
                 }
-            }
-            if (host.platform != SettingsPlatform.ANDROID) {
-                switch(
-                    id = "diagnosticLogging",
-                    title = stringResource(Res.string.settings_diagnostic_logging),
-                    description = stringResource(Res.string.settings_diagnostic_logging_description),
-                    checked = settings.enableLogging,
-                ) {
-                    settings.enableLogging = it
-                    host.onSettingChanged(SettingsChangeEffect.LOGGING, it)
+                host.privacyDiagnosticActions.forEach { item ->
+                    action(item.id, item.title, item.description, enabled = item.enabled, onClick = item.onClick)
                 }
-            }
-            host.privacyDiagnosticActions.forEach { item ->
-                action(item.id, item.title, item.description, enabled = item.enabled, onClick = item.onClick)
             }
         }
         group("blocklists", stringResource(Res.string.privacy_blocklists)) {

@@ -23,9 +23,12 @@ import coil3.ImageLoader
 import coil3.SingletonImageLoader
 import com.metrolist.android.backup.BackupRestoreManager
 import com.metrolist.android.custom.CustomAuthWebViewHelper
+import com.metrolist.android.custom.CustomAutoBackupManager
 import com.metrolist.android.custom.CustomCatalogProvider
+import com.metrolist.android.custom.CustomConfigStore
 import com.metrolist.android.custom.CustomMediaCacheManager
 import com.metrolist.android.custom.ExternalCatalogTrack
+import com.metrolist.android.custom.GeminiUsageTracker
 import com.metrolist.android.deviceconnect.AndroidDeviceConnect
 import com.metrolist.android.di.appModule
 import com.metrolist.android.locale.AppLocale
@@ -258,24 +261,31 @@ class App :
         CustomMediaCacheManager.init(applicationContext)
         CustomCatalogProvider.initDiskCache(applicationContext)
         CustomAuthWebViewHelper.registerContext(applicationContext)
+        GeminiUsageTracker.init(applicationContext)
         CustomCatalogProvider.externalYouTubeLikesFetcher = {
-            val songs =
-                GlobalYouTubeRepository.instance
-                    .getPlaylist(
-                        playlistId = "LM",
-                        applyContentFilters = false,
-                        allowOfflineFallback = true,
-                    ).playlistSongs()
-            songs.map { song ->
-                ExternalCatalogTrack(
-                    source = "youtube",
-                    externalId = song.id,
-                    artist = song.artists.joinToString(", ") { it.name }.trim(),
-                    title = song.title,
-                    durationSec = song.duration,
-                    coverUrl = song.thumbnail,
-                    isExplicit = song.isExplicit,
-                )
+            if (com.metrolist.shared.ui.components.LocalProfileBridge.localModeEnabled ||
+                Settings.shared.innerTubeCookie.isBlank()
+            ) {
+                emptyList()
+            } else {
+                val songs =
+                    GlobalYouTubeRepository.instance
+                        .getPlaylist(
+                            playlistId = "LM",
+                            applyContentFilters = false,
+                            allowOfflineFallback = true,
+                        ).playlistSongs()
+                songs.map { song ->
+                    ExternalCatalogTrack(
+                        source = "youtube",
+                        externalId = song.id,
+                        artist = song.artists.joinToString(", ") { it.name }.trim(),
+                        title = song.title,
+                        durationSec = song.duration,
+                        coverUrl = song.thumbnail,
+                        isExplicit = song.isExplicit,
+                    )
+                }
             }
         }
         MusicService.offlineScrobbleSender = { pending ->
@@ -417,6 +427,11 @@ class App :
     private fun startDatabaseDependentServices() {
         get<CoroutineScope>().launch(Dispatchers.IO) {
             SongLikeState.recoverDatabaseLikes(get<MusicDatabase>())
+            CustomAutoBackupManager.runIfDue(
+                appContext = applicationContext,
+                configStore = get<CustomConfigStore>(),
+                extraLikedIds = SongLikeState.likedSongIds,
+            )
         }
         get<CoroutineScope>().launch {
             MusicRecognitionService.status.collect {

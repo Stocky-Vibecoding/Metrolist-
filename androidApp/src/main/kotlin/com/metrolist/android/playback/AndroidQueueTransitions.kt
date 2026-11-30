@@ -4,8 +4,8 @@ import android.os.SystemClock
 import androidx.compose.runtime.snapshotFlow
 import androidx.media3.common.Player
 import com.metrolist.android.custom.AiWaveEngine
+import com.metrolist.android.custom.CustomConfigStore
 import com.metrolist.android.custom.CustomMediaCacheManager
-import com.metrolist.android.custom.HybridStreamResolver
 import com.metrolist.android.deviceconnect.AndroidDeviceConnect
 import com.metrolist.android.listentogether.AndroidListenTogetherManager
 import com.metrolist.shared.api.musicvideo.MusicVideoResolver
@@ -44,14 +44,13 @@ import kotlin.time.Duration.Companion.milliseconds
 internal const val DEFAULT_SMOOTH_CROSSFADE_MS = 3_000L
 internal const val MANUAL_SKIP_CROSSFADE_MS = 450L
 
-internal fun effectiveCrossfadeEnabled(): Boolean = true
+internal fun effectiveCrossfadeEnabled(isWaveQueue: Boolean = false): Boolean =
+    CustomConfigStore.sharedInstance?.current?.waveCrossfadeEnabled == true
 
-internal fun effectiveCrossfadeDurationMs(): Long =
-    if (Settings.shared.crossfadeEnabled) {
-        (Settings.shared.crossfadeDuration * 1_000f).toLong().coerceIn(1_000L, 12_000L)
-    } else {
-        DEFAULT_SMOOTH_CROSSFADE_MS
-    }
+internal fun effectiveCrossfadeDurationMs(isWaveQueue: Boolean = false): Long {
+    val sec = CustomConfigStore.sharedInstance?.current?.waveCrossfadeDurationSec?.coerceIn(2, 4) ?: 3
+    return sec * 1_000L
+}
 
 internal class AndroidQueueTransitions(
     private val player: AndroidPlaybackPlayer,
@@ -151,36 +150,6 @@ internal class AndroidQueueTransitions(
             }
         }
 
-        // Фоновая предзагрузка текущего + 2–3 (или 5–6 при нестабильной сети) следующих треков в 4 ГБ кэш
-        scope.launch {
-            combine(
-                player.currentMediaItemIndex,
-                player.songQueue,
-                player.currentPlaybackResource,
-            ) { index, songs, resource ->
-                Triple(index, songs.drop(index.coerceAtLeast(0)).take(6), resource?.videoId)
-            }.distinctUntilChanged()
-                .collectLatest { (index, upcoming, _) ->
-                    if (index < 0 || upcoming.isEmpty()) return@collectLatest
-                    val vibeTag =
-                        if (queue.isMyWaveQueue()) {
-                            AiWaveEngine.sharedInstance?.currentVibeTag()
-                        } else {
-                            null
-                        }
-                    CustomMediaCacheManager.preloadUpcomingTracks(
-                        songs = upcoming,
-                        vibeTag = vibeTag,
-                    )
-                    // Лёгкий пре-резолв ссылки следующего трека для мгновенного переключения
-                    upcoming.getOrNull(1)?.let { nextSong ->
-                        scope.launch(Dispatchers.IO) {
-                            HybridStreamResolver.preResolve(nextSong)
-                        }
-                    }
-                }
-        }
-
         scope.launch {
             combine(
                 player.currentPosition,
@@ -201,13 +170,14 @@ internal class AndroidQueueTransitions(
                 val current = player.currentSong.value
                 val isGapless =
                     Settings.shared.crossfadeGapless && songsShareAlbum(current, next)
-                val crossfadeActive = effectiveCrossfadeEnabled()
+                val isWave = queue.isMyWaveQueue()
+                val crossfadeActive = effectiveCrossfadeEnabled(isWaveQueue = isWave)
                 val crossfadeDurationMs =
                     playbackCrossfadeDurationMs(
                         enabled = crossfadeActive,
                         preserveSameAlbumGapless = Settings.shared.crossfadeGapless,
                         sameAlbum = isGapless,
-                        configuredDurationMs = effectiveCrossfadeDurationMs(),
+                        configuredDurationMs = effectiveCrossfadeDurationMs(isWaveQueue = isWave),
                         outgoingDurationMs = duration,
                         incomingDurationMs = next.duration?.times(1_000L) ?: duration,
                     )

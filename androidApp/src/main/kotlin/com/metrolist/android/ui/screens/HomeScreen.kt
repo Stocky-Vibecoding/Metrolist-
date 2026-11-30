@@ -95,13 +95,17 @@ import com.metrolist.shared.generated.resources.refreshing
 import com.metrolist.shared.generated.resources.shuffle
 import com.metrolist.shared.generated.resources.try_again
 import com.metrolist.shared.generated.resources.unpin_from_speed_dial
+import com.metrolist.shared.model.ArtistItem
 import com.metrolist.shared.model.BrowseItem
+import com.metrolist.shared.model.SearchFilter
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.model.YTItem
 import com.metrolist.shared.model.isAvailableOffline
 import com.metrolist.shared.settings.LibraryFilterType
+import com.metrolist.shared.state.GlobalYouTubeRepository
 import com.metrolist.shared.ui.LocalIsTv
 import com.metrolist.shared.ui.components.ChipShelf
+import com.metrolist.shared.ui.components.CollectionPreviews
 import com.metrolist.shared.ui.components.HomeLoadingPlaceholder
 import com.metrolist.shared.ui.components.PopupVisibility
 import com.metrolist.shared.ui.components.RefreshIndicator
@@ -116,11 +120,13 @@ import com.metrolist.shared.ui.screens.homeContentText
 import com.metrolist.shared.ui.tv.RequestTvFocus
 import com.metrolist.shared.ui.tv.tvFocusHighlight
 import com.metrolist.shared.youtube.playback.PlaybackNetworkStateStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.stringResource
 import org.koin.androidx.compose.koinViewModel
@@ -188,9 +194,11 @@ fun HomeScreen(
         CustomHomeShelvesBridge.requestLoad(force = false)
     }
 
-    // Если на диске лежал старый снимок без новых полок — разово подгружаем свежий
+    // Если на диске лежал старый снимок без артистов/новинок — разово подгружаем свежий
     LaunchedEffect(snapshot.updatedAtMs, isOffline) {
-        if (!isOffline && !refreshedLegacySnapshot && snapshot.updatedAtMs > 0L && snapshot.yandexNewReleases.isEmpty()) {
+        if (!isOffline && !refreshedLegacySnapshot && snapshot.updatedAtMs > 0L &&
+            (snapshot.yandexNewReleases.isEmpty() || snapshot.yandexArtists.isEmpty())
+        ) {
             refreshedLegacySnapshot = true
             CustomHomeShelvesBridge.requestLoad(force = true)
         }
@@ -222,12 +230,17 @@ fun HomeScreen(
     val yandexNewSongs = remember(snapshot.yandexNewReleases) { snapshot.yandexNewReleases.map { it.toSongItem() }.distinctBy { it.id } }
     val yandexDailySongs = remember(snapshot.yandexDailyTracks) { snapshot.yandexDailyTracks.map { it.toSongItem() }.distinctBy { it.id } }
     val yandexPremiereSongs = remember(snapshot.yandexPremiereTracks) { snapshot.yandexPremiereTracks.map { it.toSongItem() }.distinctBy { it.id } }
+    val yandexDejaVuSongs = remember(snapshot.yandexDejaVuTracks) { snapshot.yandexDejaVuTracks.map { it.toSongItem() }.distinctBy { it.id } }
+    val yandexArtistItems = remember(snapshot.yandexArtists) { snapshot.yandexArtists.map { it.toArtistItem() }.distinctBy { it.id } }
 
     val vkRecSongs = remember(snapshot.vkChart) { snapshot.vkChart.map { it.toSongItem() }.distinctBy { it.id } }
     val vkPopSongs = remember(snapshot.vkPopular) { snapshot.vkPopular.map { it.toSongItem() }.distinctBy { it.id } }
-    val vkMySongs = remember(snapshot.vkMyMusic) { snapshot.vkMyMusic.map { it.toSongItem() }.distinctBy { it.id } }
+    val vkNewSongs = remember(snapshot.vkNewReleases) { snapshot.vkNewReleases.map { it.toSongItem() }.distinctBy { it.id } }
+    val vkArtistItems = remember(snapshot.vkArtists) { snapshot.vkArtists.map { it.toArtistItem() }.distinctBy { it.id } }
 
     val deezerSongs = remember(snapshot.deezerChart) { snapshot.deezerChart.map { it.toSongItem() }.distinctBy { it.id } }
+    val deezerNewSongs = remember(snapshot.deezerNewReleases) { snapshot.deezerNewReleases.map { it.toSongItem() }.distinctBy { it.id } }
+    val deezerArtistItems = remember(snapshot.deezerArtists) { snapshot.deezerArtists.map { it.toArtistItem() }.distinctBy { it.id } }
     val radarSongs = remember(snapshot.releaseRadar) { snapshot.releaseRadar.map { it.toSongItem() }.distinctBy { it.id } }
 
     val customSourceShelves: List<HomeShelf>? =
@@ -237,12 +250,18 @@ fun HomeScreen(
             yandexNewSongs,
             yandexDailySongs,
             yandexPremiereSongs,
+            yandexDejaVuSongs,
+            yandexArtistItems,
             snapshot.yandexDailyTitle,
             snapshot.yandexPremiereTitle,
+            snapshot.yandexDejaVuTitle,
             vkRecSongs,
             vkPopSongs,
-            vkMySongs,
+            vkNewSongs,
+            vkArtistItems,
             deezerSongs,
+            deezerNewSongs,
+            deezerArtistItems,
             radarSongs,
             offlineCachedSongs,
         ) {
@@ -262,19 +281,6 @@ fun HomeScreen(
                                 ),
                             )
                         }
-                        if (yandexChartSongs.isNotEmpty()) {
-                            add(
-                                HomeShelf(
-                                    key = "ym_chart_grid",
-                                    title = "Чарт Я.Музыки",
-                                    items = yandexChartSongs,
-                                    style = HomeShelfStyle.SONG_GRID,
-                                    headerAction = HomeShelfHeaderAction.PLAY_ALL,
-                                    rows = 4,
-                                    compactRows = true,
-                                ),
-                            )
-                        }
                         if (yandexDailySongs.isNotEmpty()) {
                             add(
                                 HomeShelf(
@@ -288,11 +294,34 @@ fun HomeScreen(
                                 ),
                             )
                         }
+                        if (yandexChartSongs.isNotEmpty()) {
+                            add(
+                                HomeShelf(
+                                    key = "ym_chart_grid",
+                                    title = "Чарт Я.Музыки",
+                                    items = yandexChartSongs,
+                                    style = HomeShelfStyle.SONG_GRID,
+                                    headerAction = HomeShelfHeaderAction.PLAY_ALL,
+                                    rows = 4,
+                                    compactRows = true,
+                                ),
+                            )
+                        }
+                        if (yandexArtistItems.isNotEmpty()) {
+                            add(
+                                HomeShelf(
+                                    key = "ym_artists_carousel",
+                                    title = "Артисты Я.Музыки",
+                                    items = yandexArtistItems,
+                                    style = HomeShelfStyle.CAROUSEL,
+                                ),
+                            )
+                        }
                         if (yandexNewSongs.isNotEmpty()) {
                             add(
                                 HomeShelf(
                                     key = "ym_new_releases_carousel",
-                                    title = "Новые релизы Я.Музыки",
+                                    title = "Новые релизы",
                                     items = yandexNewSongs,
                                     style = HomeShelfStyle.CAROUSEL,
                                     headerAction = HomeShelfHeaderAction.PLAY_ALL,
@@ -305,6 +334,19 @@ fun HomeScreen(
                                     key = "ym_premiere_grid",
                                     title = snapshot.yandexPremiereTitle,
                                     items = yandexPremiereSongs,
+                                    style = HomeShelfStyle.SONG_GRID,
+                                    headerAction = HomeShelfHeaderAction.PLAY_ALL,
+                                    rows = 4,
+                                    compactRows = true,
+                                ),
+                            )
+                        }
+                        if (yandexDejaVuSongs.isNotEmpty()) {
+                            add(
+                                HomeShelf(
+                                    key = "ym_dejavu_grid",
+                                    title = snapshot.yandexDejaVuTitle,
+                                    items = yandexDejaVuSongs,
                                     style = HomeShelfStyle.SONG_GRID,
                                     headerAction = HomeShelfHeaderAction.PLAY_ALL,
                                     rows = 4,
@@ -355,7 +397,7 @@ fun HomeScreen(
                             add(
                                 HomeShelf(
                                     key = "vk_popular_grid",
-                                    title = "Популярное VK",
+                                    title = "Чарт и популярное VK",
                                     items = vkPopSongs,
                                     style = HomeShelfStyle.SONG_GRID,
                                     headerAction = HomeShelfHeaderAction.PLAY_ALL,
@@ -364,12 +406,22 @@ fun HomeScreen(
                                 ),
                             )
                         }
-                        if (vkMySongs.isNotEmpty()) {
+                        if (vkArtistItems.isNotEmpty()) {
                             add(
                                 HomeShelf(
-                                    key = "vk_my_music_carousel",
-                                    title = "Моя музыка VK",
-                                    items = vkMySongs,
+                                    key = "vk_artists_carousel",
+                                    title = "Артисты VK",
+                                    items = vkArtistItems,
+                                    style = HomeShelfStyle.CAROUSEL,
+                                ),
+                            )
+                        }
+                        if (vkNewSongs.isNotEmpty()) {
+                            add(
+                                HomeShelf(
+                                    key = "vk_new_releases_carousel",
+                                    title = "Новинки VK",
+                                    items = vkNewSongs,
                                     style = HomeShelfStyle.CAROUSEL,
                                     headerAction = HomeShelfHeaderAction.PLAY_ALL,
                                 ),
@@ -411,6 +463,27 @@ fun HomeScreen(
                                     headerAction = HomeShelfHeaderAction.PLAY_ALL,
                                     rows = 4,
                                     compactRows = true,
+                                ),
+                            )
+                        }
+                        if (deezerArtistItems.isNotEmpty()) {
+                            add(
+                                HomeShelf(
+                                    key = "dz_artists_carousel",
+                                    title = "Топ артистов • Deezer",
+                                    items = deezerArtistItems,
+                                    style = HomeShelfStyle.CAROUSEL,
+                                ),
+                            )
+                        }
+                        if (deezerNewSongs.isNotEmpty()) {
+                            add(
+                                HomeShelf(
+                                    key = "dz_new_releases_carousel",
+                                    title = "Новые релизы • Deezer",
+                                    items = deezerNewSongs,
+                                    style = HomeShelfStyle.CAROUSEL,
+                                    headerAction = HomeShelfHeaderAction.PLAY_ALL,
                                 ),
                             )
                         }
@@ -502,17 +575,63 @@ fun HomeScreen(
     val homeContent: @Composable () -> Unit = {
         val sharedText = homeContentText()
         val onHomeItemClick: (YTItem) -> Unit = { item ->
-            handleItemClick(
-                item,
-                onNavigateToAlbum,
-                onNavigateToArtist,
-                onNavigateToPlaylist,
-                onNavigateToPodcast,
-                playerConnection,
-                scope,
-                onNavigateToBrowse,
-                startVideo = false,
-            )
+            if (item is ArtistItem && item.id.startsWith("ext_artist_")) {
+                scope.launch {
+                    val resolved =
+                        try {
+                            withContext(Dispatchers.IO) {
+                                GlobalYouTubeRepository.instance
+                                    .searchFiltered(
+                                        query = item.title,
+                                        filter = SearchFilter.ARTIST,
+                                        allowOfflineFallback = false,
+                                    ).items
+                                    .filterIsInstance<ArtistItem>()
+                                    .firstOrNull { it.id.isNotBlank() }
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            null
+                        }
+                    if (resolved != null) {
+                        val preview =
+                            if (resolved.thumbnail.isNullOrBlank() && !item.thumbnail.isNullOrBlank()) {
+                                resolved.copy(thumbnail = item.thumbnail)
+                            } else {
+                                resolved
+                            }
+                        CollectionPreviews.record(preview)
+                        onNavigateToArtist(resolved.id)
+                    } else {
+                        val artistSongs =
+                            customSourceShelves
+                                .orEmpty()
+                                .flatMap { it.items }
+                                .filterIsInstance<SongItem>()
+                                .filter { song ->
+                                    song.artists.any { it.name.equals(item.title, ignoreCase = true) }
+                                }.distinctBy { it.id }
+                        if (artistSongs.isNotEmpty()) {
+                            playerConnection?.playQueue(artistSongs, queueTitle = item.title)
+                        } else {
+                            Toast.makeText(context, "Не удалось открыть артиста ${item.title}", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            } else {
+                handleItemClick(
+                    item,
+                    onNavigateToAlbum,
+                    onNavigateToArtist,
+                    onNavigateToPlaylist,
+                    onNavigateToPodcast,
+                    playerConnection,
+                    scope,
+                    onNavigateToBrowse,
+                    startVideo = false,
+                )
+            }
         }
         HomeContent(
             uiState = uiState,
@@ -568,9 +687,12 @@ fun HomeScreen(
                     item(key = "tv_refresh") {
                         Button(
                             onClick = {
-                                isRefreshing = true
-                                CustomHomeShelvesBridge.requestLoad(force = true)
-                                viewModel.shared.refresh { isRefreshing = false }
+                                if (selectedSource == HomeSourceTab.YOUTUBE) {
+                                    isRefreshing = true
+                                    viewModel.shared.refresh { isRefreshing = false }
+                                } else {
+                                    CustomHomeShelvesBridge.requestLoad(force = true)
+                                }
                             },
                             enabled = rootActive && !showTopRefreshIndicator,
                             modifier =
@@ -686,9 +808,12 @@ fun HomeScreen(
             PullToRefreshBox(
                 isRefreshing = showTopRefreshIndicator,
                 onRefresh = {
-                    isRefreshing = true
-                    CustomHomeShelvesBridge.requestLoad(force = true)
-                    viewModel.shared.refresh { isRefreshing = false }
+                    if (selectedSource == HomeSourceTab.YOUTUBE) {
+                        isRefreshing = true
+                        viewModel.shared.refresh { isRefreshing = false }
+                    } else {
+                        CustomHomeShelvesBridge.requestLoad(force = true)
+                    }
                 },
                 state = pullToRefreshState,
                 indicator = {

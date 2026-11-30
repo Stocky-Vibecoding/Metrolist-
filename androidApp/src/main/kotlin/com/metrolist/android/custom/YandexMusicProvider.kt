@@ -383,11 +383,12 @@ class YandexMusicProvider(
         }
 
     /**
-     * Выбирает самую раннюю дату выхода трека среди альбомов (игнорируя сборники `compilation`, если есть оригинальный релиз).
+     * Выбирает самую раннюю дату выхода трека среди альбомов,
+     * игнорируя сборники и переиздания (remaster, deluxe, expanded, anniversary, best of, greatest hits).
      */
     private fun parseAlbumRelease(albums: JSONArray?): Pair<Int?, Long?> {
         if (albums == null || albums.length() == 0) return null to null
-        val nonCompilations = mutableListOf<Pair<Int?, Long?>>()
+        val originals = mutableListOf<Pair<Int?, Long?>>()
         val allParsed = mutableListOf<Pair<Int?, Long?>>()
         for (i in 0 until albums.length()) {
             val alb = albums.optJSONObject(i) ?: continue
@@ -406,12 +407,15 @@ class YandexMusicProvider(
             if (year == null && ms == null) continue
             val pair = year to ms
             allParsed.add(pair)
+            val albTitle = alb.optString("title").trim()
+            val albVersion = alb.optString("version").trim()
+            val fullAlbName = listOf(albTitle, albVersion).filter { it.isNotBlank() }.joinToString(" ")
             val type = alb.optString("type").trim()
-            if (!type.equals("compilation", ignoreCase = true)) {
-                nonCompilations.add(pair)
+            if (!WaveQualityValidator.isReissueOrCompilationAlbum(fullAlbName, type)) {
+                originals.add(pair)
             }
         }
-        val pool = nonCompilations.ifEmpty { allParsed }
+        val pool = originals.ifEmpty { allParsed }
         if (pool.isEmpty()) return null to null
         return pool.minWithOrNull(
             compareBy<Pair<Int?, Long?>>(
