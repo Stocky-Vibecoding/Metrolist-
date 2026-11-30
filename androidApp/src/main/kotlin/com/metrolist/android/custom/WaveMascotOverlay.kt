@@ -1440,8 +1440,12 @@ fun WaveHomeScreen(
     }
 
     if (showWaveSettingsSheet) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
+        val sheetState =
+            rememberModalSheetState(
+                initialValue = SheetValue.Hidden,
+                enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+            )
+        AdaptiveModalBottomSheet(
             onDismissRequest = { showWaveSettingsSheet = false },
             sheetState = sheetState,
         ) {
@@ -1472,8 +1476,12 @@ fun WaveHomeScreen(
         val song = currentSong!!
         val artist = song.artists.joinToString(", ") { it.name }.trim()
         val currentOverride = configStore.getTrackSourceOverride(song.id, artist, song.title)
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
+        val sheetState =
+            rememberModalSheetState(
+                initialValue = SheetValue.Hidden,
+                enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+            )
+        AdaptiveModalBottomSheet(
             onDismissRequest = { showSourcePickerSheet = false },
             sheetState = sheetState,
         ) {
