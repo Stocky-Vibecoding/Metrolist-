@@ -518,29 +518,6 @@ fun HomeScreen(
     var isRefreshing by remember { mutableStateOf(false) }
     val showTopRefreshIndicator = isRefreshing || uiState.isRefreshing || CustomHomeShelvesBridge.isLoading
     val isTv = LocalIsTv.current
-    var showFloatingActions by remember { mutableStateOf(true) }
-    val fabNestedScrollConnection =
-        remember {
-            object : NestedScrollConnection {
-                override fun onPreScroll(
-                    available: Offset,
-                    source: NestedScrollSource,
-                ): Offset {
-                    if (source == NestedScrollSource.UserInput) {
-                        when {
-                            available.y < -1f -> showFloatingActions = false
-                            available.y > 1f -> showFloatingActions = true
-                        }
-                    }
-                    return Offset.Zero
-                }
-            }
-        }
-
-    val selectedChip = uiState.selectedChip
-    val miniPlayerInset = LocalMiniPlayerBottomInset.current
-    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-    val enablePullToRefresh = !isTv
     val topPadding = tabContentTopPadding()
 
     val initialTvFocusRequester = remember { FocusRequester() }
@@ -576,44 +553,44 @@ fun HomeScreen(
         val sharedText = homeContentText()
         val onHomeItemClick: (YTItem) -> Unit = { item ->
             if (item is ArtistItem && item.id.startsWith("ext_artist_")) {
-                scope.launch {
-                    val resolved =
-                        try {
-                            withContext(Dispatchers.IO) {
-                                GlobalYouTubeRepository.instance
-                                    .searchFiltered(
-                                        query = item.title,
-                                        filter = SearchFilter.ARTIST,
-                                        allowOfflineFallback = false,
-                                    ).items
-                                    .filterIsInstance<ArtistItem>()
-                                    .firstOrNull { it.id.isNotBlank() }
+                val artistSongs =
+                    customSourceShelves
+                        .orEmpty()
+                        .flatMap { it.items }
+                        .filterIsInstance<SongItem>()
+                        .filter { song ->
+                            song.artists.any { it.name.equals(item.title, ignoreCase = true) }
+                        }.distinctBy { it.id }
+                if (artistSongs.isNotEmpty()) {
+                    playerConnection?.playQueue(artistSongs, queueTitle = item.title)
+                } else {
+                    scope.launch {
+                        val resolved =
+                            try {
+                                withContext(Dispatchers.IO) {
+                                    GlobalYouTubeRepository.instance
+                                        .searchFiltered(
+                                            query = item.title,
+                                            filter = SearchFilter.ARTIST,
+                                            allowOfflineFallback = false,
+                                        ).items
+                                        .filterIsInstance<ArtistItem>()
+                                        .firstOrNull { it.id.isNotBlank() }
+                                }
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                null
                             }
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (_: Exception) {
-                            null
-                        }
-                    if (resolved != null) {
-                        val preview =
-                            if (resolved.thumbnail.isNullOrBlank() && !item.thumbnail.isNullOrBlank()) {
-                                resolved.copy(thumbnail = item.thumbnail)
-                            } else {
-                                resolved
-                            }
-                        CollectionPreviews.record(preview)
-                        onNavigateToArtist(resolved.id)
-                    } else {
-                        val artistSongs =
-                            customSourceShelves
-                                .orEmpty()
-                                .flatMap { it.items }
-                                .filterIsInstance<SongItem>()
-                                .filter { song ->
-                                    song.artists.any { it.name.equals(item.title, ignoreCase = true) }
-                                }.distinctBy { it.id }
-                        if (artistSongs.isNotEmpty()) {
-                            playerConnection?.playQueue(artistSongs, queueTitle = item.title)
+                        if (resolved != null) {
+                            val preview =
+                                if (resolved.thumbnail.isNullOrBlank() && !item.thumbnail.isNullOrBlank()) {
+                                    resolved.copy(thumbnail = item.thumbnail)
+                                } else {
+                                    resolved
+                                }
+                            CollectionPreviews.record(preview)
+                            onNavigateToArtist(resolved.id)
                         } else {
                             Toast.makeText(context, "Не удалось открыть артиста ${item.title}", Toast.LENGTH_SHORT).show()
                         }
