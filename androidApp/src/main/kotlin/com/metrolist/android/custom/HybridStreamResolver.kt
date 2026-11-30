@@ -410,6 +410,7 @@ object CustomMediaCacheManager {
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeDownloads = ConcurrentHashMap.newKeySet<String>()
     private val protectedSafeKeys = ConcurrentHashMap.newKeySet<String>()
+    private val cachedSafeKeys = ConcurrentHashMap.newKeySet<String>()
     private val networkErrorTimestamps = ArrayDeque<Long>()
     private val networkLock = Any()
 
@@ -442,9 +443,11 @@ object CustomMediaCacheManager {
         val lDir = File(appContext.filesDir, "custom_liked_downloads").apply { mkdirs() }
         waveCacheDir = wDir
         likedDownloadsDir = lDir
-        trimDirToLimit(wDir, MAX_WAVE_CACHE_BYTES)
-        trimLikedDirToLimit(lDir, MAX_LIKED_CACHE_BYTES)
-        refreshStatsAsync()
+        ioScope.launch {
+            trimDirToLimit(wDir, MAX_WAVE_CACHE_BYTES)
+            trimLikedDirToLimit(lDir, MAX_LIKED_CACHE_BYTES)
+            refreshStats()
+        }
     }
 
     fun isHqCompressionEnabled(): Boolean =
@@ -500,6 +503,11 @@ object CustomMediaCacheManager {
         if (liked != null && liked.exists() && liked.length() > 16_384L) return true
         val cached = waveCacheDir?.let { File(it, "$safe.audio") }
         return cached != null && cached.exists() && cached.length() > 16_384L
+    }
+
+    fun hasLocalFileFast(videoId: String): Boolean {
+        if (videoId.isBlank()) return false
+        return safeKey(videoId) in cachedSafeKeys
     }
 
     fun getLocalPlaybackResource(
@@ -654,7 +662,10 @@ object CustomMediaCacheManager {
 
         ioScope.launch {
             try {
-                if (dstAudio.exists() && dstAudio.length() > 16_384L && !isHqCompressionEnabled()) {
+                if (dstAudio.exists() && dstAudio.length() > 16_384L) {
+                    if (isHqCompressionEnabled()) {
+                        compressExistingEntryIfNeeded(dir, safe)
+                    }
                     touchMetaTimestamp(dir, safe)
                     trimLikedDirToLimit(dir, MAX_LIKED_CACHE_BYTES)
                     refreshStats()
@@ -662,7 +673,7 @@ object CustomMediaCacheManager {
                 }
 
                 val waveDir = waveCacheDir
-                if (waveDir != null && !isHqCompressionEnabled()) {
+                if (waveDir != null) {
                     val cachedAudio = File(waveDir, "$safe.audio")
                     val cachedMeta = File(waveDir, "$safe.json")
                     if (cachedAudio.exists() && cachedAudio.length() > 16_384L) {
@@ -676,6 +687,9 @@ object CustomMediaCacheManager {
                                 }
                                 if (cachedMeta.exists()) {
                                     cachedMeta.copyTo(File(dir, "$safe.json"), overwrite = true)
+                                }
+                                if (isHqCompressionEnabled()) {
+                                    compressExistingEntryIfNeeded(dir, safe)
                                 }
                                 touchMetaTimestamp(dir, safe)
                             }.isSuccess
@@ -797,6 +811,7 @@ object CustomMediaCacheManager {
     fun invalidateTrack(videoId: String) {
         if (videoId.isBlank()) return
         val safe = safeKey(videoId)
+        cachedSafeKeys.remove(safe)
         waveCacheDir?.let { dir ->
             File(dir, "$safe.audio").delete()
             File(dir, "$safe.json").delete()
@@ -939,11 +954,12 @@ object CustomMediaCacheManager {
                 ResolverDiagnostics.hdCoverFor(song.id)
                     ?: song.thumbnail?.takeUnless { it == CustomMascotAssets.fallbackCoverUri }
             val nowMs = System.currentTimeMillis()
+            val fallbackMime = resource.mimeType?.takeIf { it.isNotBlank() } ?: "audio/mpeg"
             val actualMime =
                 if (isHqCompressionEnabled()) {
-                    compressAudioToAac192k(finalFile)
+                    compressAudioToAac192k(finalFile, fallbackMime)
                 } else {
-                    resource.mimeType ?: "audio/mpeg"
+                    fallbackMime
                 }
             val actualBitrate =
                 if (actualMime == "audio/mp4a-latm" && isHqCompressionEnabled()) {
@@ -971,6 +987,7 @@ object CustomMediaCacheManager {
                 metaTmpFile.copyTo(metaFile, overwrite = true)
                 metaTmpFile.delete()
             }
+            cachedSafeKeys.add(safe)
             recordNetworkSuccess()
             Log.d(TAG, "Saved audio to ${dir.name}: ${song.title} (${finalFile.length() / 1024} KB)")
             true
@@ -987,9 +1004,34 @@ object CustomMediaCacheManager {
         }
     }
 
+    private fun compressExistingEntryIfNeeded(
+        dir: File,
+        safe: String,
+    ) {
+        val audioFile = File(dir, "$safe.audio")
+        if (!audioFile.exists() || audioFile.length() < 64_000L) return
+        val metaFile = File(dir, "$safe.json")
+        val metaObj =
+            runCatching {
+                if (metaFile.exists()) JSONObject(metaFile.readText(Charsets.UTF_8)) else null
+            }.getOrNull()
+        val currentMime = metaObj?.optString("mimeType")?.takeIf { it.isNotBlank() } ?: "audio/mpeg"
+        if (currentMime.equals("audio/mp4a-latm", ignoreCase = true)) return
+        val newMime = compressAudioToAac192k(audioFile, currentMime)
+        if (newMime == "audio/mp4a-latm" && metaObj != null) {
+            runCatching {
+                metaObj.put("mimeType", newMime)
+                metaObj.put("bitrate", HQ_TRANSCODE_BITRATE_BPS)
+                metaFile.writeText(metaObj.toString(), Charsets.UTF_8)
+            }
+        }
+    }
+
     /** Прозрачное сжатие в AAC-LC 192 kbps через Android MediaCodec/MediaMuxer без заметной потери качества. */
-    private fun compressAudioToAac192k(audioFile: File): String {
-        val fallbackMime = "audio/mpeg"
+    private fun compressAudioToAac192k(
+        audioFile: File,
+        fallbackMime: String = "audio/mpeg",
+    ): String {
         if (!audioFile.exists() || audioFile.length() < 64_000L) return fallbackMime
         val extractor = android.media.MediaExtractor()
         var decoder: android.media.MediaCodec? = null
@@ -1012,120 +1054,191 @@ object CustomMediaCacheManager {
             val srcFormat = inputFormat ?: return fallbackMime
             val srcMime = srcFormat.getString(android.media.MediaFormat.KEY_MIME).orEmpty()
             if (srcMime.equals(android.media.MediaFormat.MIMETYPE_AUDIO_AAC, ignoreCase = true)) {
-                val existingBr = if (srcFormat.containsKey(android.media.MediaFormat.KEY_BIT_RATE)) srcFormat.getInteger(android.media.MediaFormat.KEY_BIT_RATE) else 0
+                val existingBr =
+                    if (srcFormat.containsKey(android.media.MediaFormat.KEY_BIT_RATE)) {
+                        srcFormat.getInteger(android.media.MediaFormat.KEY_BIT_RATE)
+                    } else {
+                        0
+                    }
                 if (existingBr in 1..200_000) return "audio/mp4a-latm"
             }
             extractor.selectTrack(audioTrackIdx)
 
-            val sampleRate = if (srcFormat.containsKey(android.media.MediaFormat.KEY_SAMPLE_RATE)) srcFormat.getInteger(android.media.MediaFormat.KEY_SAMPLE_RATE) else 44_100
-            val channels = if (srcFormat.containsKey(android.media.MediaFormat.KEY_CHANNEL_COUNT)) srcFormat.getInteger(android.media.MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 2) else 2
+            val sampleRate =
+                if (srcFormat.containsKey(android.media.MediaFormat.KEY_SAMPLE_RATE)) {
+                    srcFormat.getInteger(android.media.MediaFormat.KEY_SAMPLE_RATE)
+                } else {
+                    44_100
+                }
+            val channels =
+                if (srcFormat.containsKey(android.media.MediaFormat.KEY_CHANNEL_COUNT)) {
+                    srcFormat.getInteger(android.media.MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 2)
+                } else {
+                    2
+                }
 
-            decoder =
+            val dec =
                 android.media.MediaCodec.createDecoderByType(srcMime).apply {
                     configure(srcFormat, null, null, 0)
                     start()
                 }
+            decoder = dec
 
             val aacFormat =
-                android.media.MediaFormat.createAudioFormat(
-                    android.media.MediaFormat.MIMETYPE_AUDIO_AAC,
-                    sampleRate,
-                    channels,
-                ).apply {
-                    setInteger(android.media.MediaFormat.KEY_AAC_PROFILE, android.media.MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                    setInteger(android.media.MediaFormat.KEY_BIT_RATE, HQ_TRANSCODE_BITRATE_BPS)
-                    setInteger(android.media.MediaFormat.KEY_MAX_INPUT_SIZE, 65_536)
-                }
+                android.media.MediaFormat
+                    .createAudioFormat(
+                        android.media.MediaFormat.MIMETYPE_AUDIO_AAC,
+                        sampleRate,
+                        channels,
+                    ).apply {
+                        setInteger(
+                            android.media.MediaFormat.KEY_AAC_PROFILE,
+                            android.media.MediaCodecInfo.CodecProfileLevel.AACObjectLC,
+                        )
+                        setInteger(android.media.MediaFormat.KEY_BIT_RATE, HQ_TRANSCODE_BITRATE_BPS)
+                        setInteger(android.media.MediaFormat.KEY_MAX_INPUT_SIZE, 65_536)
+                    }
 
-            encoder =
+            val enc =
                 android.media.MediaCodec.createEncoderByType(android.media.MediaFormat.MIMETYPE_AUDIO_AAC).apply {
                     configure(aacFormat, null, null, android.media.MediaCodec.CONFIGURE_FLAG_ENCODE)
                     start()
                 }
+            encoder = enc
 
-            muxer = android.media.MediaMuxer(outTmp.absolutePath, android.media.MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val mux = android.media.MediaMuxer(outTmp.absolutePath, android.media.MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = mux
             var muxerTrackIdx = -1
             var muxerStarted = false
             var inputDone = false
             var decoderDone = false
-            val bufferInfo = android.media.MediaCodec.BufferInfo()
+            var encoderEos = false
+            val decInfo = android.media.MediaCodec.BufferInfo()
+            val encInfo = android.media.MediaCodec.BufferInfo()
             val timeoutUs = 10_000L
+
+            fun drainEncoder(waitForEos: Boolean) {
+                var idleTries = 0
+                while (true) {
+                    val encOutIdx = enc.dequeueOutputBuffer(encInfo, if (waitForEos) timeoutUs else 0L)
+                    when {
+                        encOutIdx == android.media.MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            if (!muxerStarted) {
+                                muxerTrackIdx = mux.addTrack(enc.outputFormat)
+                                mux.start()
+                                muxerStarted = true
+                            }
+                        }
+
+                        encOutIdx >= 0 -> {
+                            idleTries = 0
+                            val encodedBuf = enc.getOutputBuffer(encOutIdx)
+                            if (encodedBuf != null &&
+                                (encInfo.flags and android.media.MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 &&
+                                encInfo.size > 0 &&
+                                muxerStarted
+                            ) {
+                                encodedBuf.position(encInfo.offset)
+                                encodedBuf.limit(encInfo.offset + encInfo.size)
+                                mux.writeSampleData(muxerTrackIdx, encodedBuf, encInfo)
+                            }
+                            val isEos = (encInfo.flags and android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                            enc.releaseOutputBuffer(encOutIdx, false)
+                            if (isEos) {
+                                encoderEos = true
+                                return
+                            }
+                        }
+
+                        else -> {
+                            if (!waitForEos || encoderEos) return
+                            idleTries += 1
+                            if (idleTries >= 50) return
+                        }
+                    }
+                }
+            }
 
             while (!decoderDone) {
                 if (!inputDone) {
-                    val inIdx = decoder.dequeueInputBuffer(timeoutUs)
+                    val inIdx = dec.dequeueInputBuffer(timeoutUs)
                     if (inIdx >= 0) {
-                        val buf = decoder.getInputBuffer(inIdx)
+                        val buf = dec.getInputBuffer(inIdx)
                         val sampleSize = if (buf != null) extractor.readSampleData(buf, 0) else -1
                         if (sampleSize < 0) {
-                            decoder.queueInputBuffer(inIdx, 0, 0, 0L, android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            dec.queueInputBuffer(inIdx, 0, 0, 0L, android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             inputDone = true
                         } else {
-                            decoder.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                            dec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
                             extractor.advance()
                         }
                     }
                 }
 
-                val decOutIdx = decoder.dequeueOutputBuffer(bufferInfo, timeoutUs)
+                val decOutIdx = dec.dequeueOutputBuffer(decInfo, timeoutUs)
                 if (decOutIdx >= 0) {
-                    val decodedBuf = decoder.getOutputBuffer(decOutIdx)
-                    if (decodedBuf != null && bufferInfo.size > 0) {
-                        var offset = bufferInfo.offset
-                        val limit = bufferInfo.offset + bufferInfo.size
-                        var pts = bufferInfo.presentationTimeUs
+                    val decodedBuf = dec.getOutputBuffer(decOutIdx)
+                    if (decodedBuf != null && decInfo.size > 0) {
+                        var offset = decInfo.offset
+                        val limit = decInfo.offset + decInfo.size
+                        var pts = decInfo.presentationTimeUs
+                        var feedRetries = 0
                         while (offset < limit) {
-                            val encInIdx = encoder.dequeueInputBuffer(timeoutUs)
-                            if (encInIdx < 0) break
-                            val encInBuf = encoder.getInputBuffer(encInIdx) ?: break
+                            val encInIdx = enc.dequeueInputBuffer(timeoutUs)
+                            if (encInIdx < 0) {
+                                drainEncoder(waitForEos = false)
+                                feedRetries += 1
+                                if (feedRetries >= 40) break
+                                continue
+                            }
+                            feedRetries = 0
+                            val encInBuf = enc.getInputBuffer(encInIdx) ?: break
                             val chunk = minOf(encInBuf.remaining(), limit - offset)
                             val slice = decodedBuf.duplicate()
                             slice.position(offset)
                             slice.limit(offset + chunk)
                             encInBuf.put(slice)
-                            encoder.queueInputBuffer(encInIdx, 0, chunk, pts, 0)
+                            enc.queueInputBuffer(encInIdx, 0, chunk, pts, 0)
                             offset += chunk
                             val bytesPerSec = sampleRate * channels * 2L
                             if (bytesPerSec > 0L) {
                                 pts += (chunk * 1_000_000L) / bytesPerSec
                             }
+                            drainEncoder(waitForEos = false)
                         }
                     }
-                    val eof = (bufferInfo.flags and android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-                    decoder.releaseOutputBuffer(decOutIdx, false)
+                    val eof = (decInfo.flags and android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                    val lastPts = decInfo.presentationTimeUs
+                    dec.releaseOutputBuffer(decOutIdx, false)
                     if (eof) {
-                        val eosIdx = encoder.dequeueInputBuffer(timeoutUs)
-                        if (eosIdx >= 0) {
-                            encoder.queueInputBuffer(eosIdx, 0, 0, bufferInfo.presentationTimeUs, android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        var eosQueued = false
+                        for (attempt in 0 until 40) {
+                            val eosIdx = enc.dequeueInputBuffer(timeoutUs)
+                            if (eosIdx >= 0) {
+                                enc.queueInputBuffer(
+                                    eosIdx,
+                                    0,
+                                    0,
+                                    lastPts,
+                                    android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                                )
+                                eosQueued = true
+                                break
+                            }
+                            drainEncoder(waitForEos = false)
+                        }
+                        if (eosQueued) {
+                            drainEncoder(waitForEos = true)
                         }
                         decoderDone = true
                     }
-                }
-
-                while (true) {
-                    val encOutIdx = encoder.dequeueOutputBuffer(bufferInfo, 0L)
-                    if (encOutIdx == android.media.MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        if (!muxerStarted) {
-                            muxerTrackIdx = muxer.addTrack(encoder.outputFormat)
-                            muxer.start()
-                            muxerStarted = true
-                        }
-                    } else if (encOutIdx >= 0) {
-                        val encodedBuf = encoder.getOutputBuffer(encOutIdx)
-                        if (encodedBuf != null && (bufferInfo.flags and android.media.MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && bufferInfo.size > 0 && muxerStarted) {
-                            encodedBuf.position(bufferInfo.offset)
-                            encodedBuf.limit(bufferInfo.offset + bufferInfo.size)
-                            muxer.writeSampleData(muxerTrackIdx, encodedBuf, bufferInfo)
-                        }
-                        encoder.releaseOutputBuffer(encOutIdx, false)
-                    } else {
-                        break
-                    }
+                } else {
+                    drainEncoder(waitForEos = false)
                 }
             }
 
             if (muxerStarted) {
-                muxer.stop()
+                mux.stop()
             }
             if (outTmp.exists() && outTmp.length() > 16_384L && outTmp.length() < audioFile.length()) {
                 if (audioFile.delete() && (outTmp.renameTo(audioFile) || outTmp.copyTo(audioFile, overwrite = true).let { outTmp.delete(); true })) {
@@ -1252,6 +1365,15 @@ object CustomMediaCacheManager {
     private fun refreshStats() {
         val waveFiles = waveCacheDir?.listFiles()?.filter { it.isFile && it.name.endsWith(".audio") }.orEmpty()
         val likedFiles = likedDownloadsDir?.listFiles()?.filter { it.isFile && it.name.endsWith(".audio") }.orEmpty()
+        val nextKeys = HashSet<String>(waveFiles.size + likedFiles.size)
+        for (f in waveFiles) {
+            if (f.length() > 16_384L) nextKeys.add(f.name.removeSuffix(".audio"))
+        }
+        for (f in likedFiles) {
+            if (f.length() > 16_384L) nextKeys.add(f.name.removeSuffix(".audio"))
+        }
+        cachedSafeKeys.retainAll(nextKeys)
+        cachedSafeKeys.addAll(nextKeys)
         _stats.value =
             CustomCacheStats(
                 waveCacheBytes = waveFiles.sumOf { it.length() },

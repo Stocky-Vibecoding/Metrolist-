@@ -220,11 +220,14 @@ fun HomeScreen(
 
     val offlineCachedSongIds = remember(offlineCachedSongs) { offlineCachedSongs.mapTo(HashSet()) { it.id } }
 
-    val isHomeItemEnabled: (YTItem) -> Boolean = { item ->
-        !isOffline ||
-            item.isAvailableOffline(cachedSongIds) ||
-            (item is SongItem && (item.id in offlineCachedSongIds || CustomMediaCacheManager.hasLocalFile(item.id)))
-    }
+    val isHomeItemEnabled: (YTItem) -> Boolean =
+        remember(isOffline, cachedSongIds, offlineCachedSongIds) {
+            { item ->
+                !isOffline ||
+                    item.isAvailableOffline(cachedSongIds) ||
+                    (item is SongItem && (item.id in offlineCachedSongIds || CustomMediaCacheManager.hasLocalFileFast(item.id)))
+            }
+        }
 
     val yandexChartSongs = remember(snapshot.yandexChart) { snapshot.yandexChart.map { it.toSongItem() }.distinctBy { it.id } }
     val yandexNewSongs = remember(snapshot.yandexNewReleases) { snapshot.yandexNewReleases.map { it.toSongItem() }.distinctBy { it.id } }
@@ -244,7 +247,27 @@ fun HomeScreen(
     val radarSongs = remember(snapshot.releaseRadar) { snapshot.releaseRadar.map { it.toSongItem() }.distinctBy { it.id } }
 
     val customSourceShelves: List<HomeShelf>? =
-        remember(selectedSource, snapshot, offlineCachedSongs) {
+        remember(
+            selectedSource,
+            yandexChartSongs,
+            yandexNewSongs,
+            yandexDailySongs,
+            yandexPremiereSongs,
+            yandexDejaVuSongs,
+            yandexArtistItems,
+            snapshot.yandexDailyTitle,
+            snapshot.yandexPremiereTitle,
+            snapshot.yandexDejaVuTitle,
+            vkRecSongs,
+            vkPopSongs,
+            vkNewSongs,
+            vkArtistItems,
+            deezerSongs,
+            deezerNewSongs,
+            deezerArtistItems,
+            radarSongs,
+            offlineCachedSongs,
+        ) {
             when (selectedSource) {
                 HomeSourceTab.YOUTUBE -> null
 
@@ -497,6 +520,26 @@ fun HomeScreen(
     var showSpeedDialSurpriseMenu by remember { mutableStateOf(false) }
     var isRefreshing by remember { mutableStateOf(false) }
     val showTopRefreshIndicator = isRefreshing || uiState.isRefreshing || CustomHomeShelvesBridge.isLoading
+    val isTv = LocalIsTv.current
+    var showFloatingActions by remember { mutableStateOf(true) }
+    val fabNestedScrollConnection =
+        remember {
+            object : NestedScrollConnection {
+                override fun onPreScroll(
+                    available: Offset,
+                    source: NestedScrollSource,
+                ): Offset {
+                    if (source == NestedScrollSource.UserInput) {
+                        when {
+                            available.y < -1f -> showFloatingActions = false
+                            available.y > 1f -> showFloatingActions = true
+                        }
+                    }
+                    return Offset.Zero
+                }
+            }
+        }
+
     val selectedChip = uiState.selectedChip
     val miniPlayerInset = LocalMiniPlayerBottomInset.current
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -536,44 +579,44 @@ fun HomeScreen(
         val sharedText = homeContentText()
         val onHomeItemClick: (YTItem) -> Unit = { item ->
             if (item is ArtistItem && item.id.startsWith("ext_artist_")) {
-                val artistSongs =
-                    customSourceShelves
-                        .orEmpty()
-                        .flatMap { it.items }
-                        .filterIsInstance<SongItem>()
-                        .filter { song ->
-                            song.artists.any { it.name.equals(item.title, ignoreCase = true) }
-                        }.distinctBy { it.id }
-                if (artistSongs.isNotEmpty()) {
-                    playerConnection?.playQueue(artistSongs, queueTitle = item.title)
-                } else {
-                    scope.launch {
-                        val resolved =
-                            try {
-                                withContext(Dispatchers.IO) {
-                                    GlobalYouTubeRepository.instance
-                                        .searchFiltered(
-                                            query = item.title,
-                                            filter = SearchFilter.ARTIST,
-                                            allowOfflineFallback = false,
-                                        ).items
-                                        .filterIsInstance<ArtistItem>()
-                                        .firstOrNull { it.id.isNotBlank() }
-                                }
-                            } catch (cancelled: CancellationException) {
-                                throw cancelled
-                            } catch (_: Exception) {
-                                null
+                scope.launch {
+                    val resolved =
+                        try {
+                            withContext(Dispatchers.IO) {
+                                GlobalYouTubeRepository.instance
+                                    .searchFiltered(
+                                        query = item.title,
+                                        filter = SearchFilter.ARTIST,
+                                        allowOfflineFallback = false,
+                                    ).items
+                                    .filterIsInstance<ArtistItem>()
+                                    .firstOrNull { it.id.isNotBlank() }
                             }
-                        if (resolved != null) {
-                            val preview =
-                                if (resolved.thumbnail.isNullOrBlank() && !item.thumbnail.isNullOrBlank()) {
-                                    resolved.copy(thumbnail = item.thumbnail)
-                                } else {
-                                    resolved
-                                }
-                            CollectionPreviews.record(preview)
-                            onNavigateToArtist(resolved.id)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            null
+                        }
+                    if (resolved != null) {
+                        val preview =
+                            if (resolved.thumbnail.isNullOrBlank() && !item.thumbnail.isNullOrBlank()) {
+                                resolved.copy(thumbnail = item.thumbnail)
+                            } else {
+                                resolved
+                            }
+                        CollectionPreviews.record(preview)
+                        onNavigateToArtist(resolved.id)
+                    } else {
+                        val artistSongs =
+                            customSourceShelves
+                                .orEmpty()
+                                .flatMap { it.items }
+                                .filterIsInstance<SongItem>()
+                                .filter { song ->
+                                    song.artists.any { it.name.equals(item.title, ignoreCase = true) }
+                                }.distinctBy { it.id }
+                        if (artistSongs.isNotEmpty()) {
+                            playerConnection?.playQueue(artistSongs, queueTitle = item.title)
                         } else {
                             Toast.makeText(context, "Не удалось открыть артиста ${item.title}", Toast.LENGTH_SHORT).show()
                         }
@@ -761,7 +804,7 @@ fun HomeScreen(
     }
 
     Box(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize().nestedScroll(fabNestedScrollConnection),
     ) {
         if (enablePullToRefresh) {
             val pullToRefreshState = rememberPullToRefreshState()
@@ -795,36 +838,42 @@ fun HomeScreen(
         }
 
         if (!isTv) {
-            Column(
+            AnimatedVisibility(
+                visible = (LocalIsTv.current || showFloatingActions),
+                enter = fadeIn() + slideInVertically { it / 2 },
+                exit = fadeOut() + slideOutVertically { it / 2 },
                 modifier =
                     Modifier
                         .align(Alignment.BottomEnd)
                         .padding(
                             bottom = floatingActionsBottomInset.value,
-                            end = 16.dp,
-                        ).padding(bottom = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
+                        ),
             ) {
-                SmallFloatingActionButton(
-                    onClick = onNavigateToRecognition,
-                    shape = RoundedCornerShape(8.dp),
-                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Icon(
-                        imageVector = MetrolistIcons.Outlined.AudioCapture,
-                        contentDescription = stringResource(Res.string.recognize_music),
-                    )
-                }
-                FloatingActionButton(
-                    onClick = ::shuffleHomeContent,
-                    shape = RoundedCornerShape(12.dp),
-                ) {
-                    Icon(
-                        imageVector = MetrolistIcons.Rounded.Shuffle,
-                        contentDescription = stringResource(Res.string.shuffle),
-                    )
+                    SmallFloatingActionButton(
+                        onClick = onNavigateToRecognition,
+                        shape = RoundedCornerShape(8.dp),
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    ) {
+                        Icon(
+                            imageVector = MetrolistIcons.Outlined.AudioCapture,
+                            contentDescription = stringResource(Res.string.recognize_music),
+                        )
+                    }
+                    FloatingActionButton(
+                        onClick = ::shuffleHomeContent,
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Icon(
+                            imageVector = MetrolistIcons.Rounded.Shuffle,
+                            contentDescription = stringResource(Res.string.shuffle),
+                        )
+                    }
                 }
             }
         }

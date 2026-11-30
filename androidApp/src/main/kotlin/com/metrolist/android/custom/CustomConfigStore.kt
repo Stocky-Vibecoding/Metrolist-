@@ -819,6 +819,7 @@ class CustomConfigStore(
             put("hybridResolverEnabled", cfg.hybridResolverEnabled)
             put("preferVkForExplicit", cfg.preferVkForExplicit)
             put("cacheWaveAndDownloadLikes", cfg.cacheWaveAndDownloadLikes)
+            put("hqCacheCompressionEnabled", cfg.hqCacheCompressionEnabled)
             put("aiCensorshipCheckEnabled", cfg.aiCensorshipCheckEnabled)
             put("yandexToken", cfg.yandexToken)
             put("vkToken", cfg.vkToken)

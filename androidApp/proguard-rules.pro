@@ -19,3 +19,6 @@
 
 # ScrobbleManager uses coroutine lambdas that R8 may strip as unreachable.
 -keep class com.metrolist.shared.scrobble.ScrobbleManager$** { *; }
+
+# Keep custom fork classes and enums used dynamically or via Koin/serialization.
+-keep class com.metrolist.android.custom.** { *; }
