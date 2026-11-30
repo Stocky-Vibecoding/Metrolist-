@@ -2367,7 +2367,7 @@ class HybridStreamResolver(
         private const val TAG = "HybridResolver"
         private const val PRE_RESOLVE_TTL_MS = 12 * 60 * 1_000L
         private const val FAILED_PROVIDER_TTL_MS = 5 * 60 * 1_000L
-        private const val DEEZER_LOOKUP_TIMEOUT_MS = 2_200L
+        private const val DEEZER_LOOKUP_TIMEOUT_MS = 1_200L
 
         @Volatile
         private var activeInstance: HybridStreamResolver? = null
