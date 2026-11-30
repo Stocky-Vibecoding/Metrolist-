@@ -497,7 +497,10 @@ fun HomeScreen(
     var showSpeedDialSurpriseMenu by remember { mutableStateOf(false) }
     var isRefreshing by remember { mutableStateOf(false) }
     val showTopRefreshIndicator = isRefreshing || uiState.isRefreshing || CustomHomeShelvesBridge.isLoading
-    val isTv = LocalIsTv.current
+    val selectedChip = uiState.selectedChip
+    val miniPlayerInset = LocalMiniPlayerBottomInset.current
+    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val enablePullToRefresh = !isTv
     val topPadding = tabContentTopPadding()
 
     val initialTvFocusRequester = remember { FocusRequester() }
