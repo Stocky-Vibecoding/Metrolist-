@@ -12,6 +12,7 @@ enum class MascotEventType(
 ) {
     VK_CENSORSHIP_BYPASS(50_000L),
     AUTO_PIVOT_SKIPS(15_000L),
+    MANUAL_PIVOT(4_000L),
     OFFLINE_WAVE_FALLBACK(60_000L),
     LATE_NIGHT_START(4 * 60 * 60 * 1_000L),
     WAVE_WARMED_OFFLINE(5_000L),
@@ -83,9 +84,17 @@ object MascotEventPhrases {
                 MascotEventType.AUTO_PIVOT_SKIPS ->
                     listOf(
                         "Поняла, не тот вайб — разворачиваю волну!",
-                        "Три скипа подряд? Сейчас сменю подачу.",
+                        "Пять скипов подряд? Сейчас сменю подачу.",
                         "Окей, перестраиваю поток под другой настрой.",
                         "Меняю ритм волны — сейчас попадём в точку.",
+                    )
+
+                MascotEventType.MANUAL_PIVOT ->
+                    listOf(
+                        "Поймала двойной тап — разворачиваю волну!",
+                        "Кручу руль волны в другую сторону!",
+                        "Окей, меняю курс — сейчас поймаем новый вайб!",
+                        "Разворот принят, подбираю другой срез вкуса.",
                     )
 
                 MascotEventType.OFFLINE_WAVE_FALLBACK ->

@@ -190,6 +190,7 @@ data class CustomAppConfig(
     val mascotFolderUri: String = "",
     val waveCrossfadeEnabled: Boolean = true,
     val waveCrossfadeDurationSec: Int = 3,
+    val waveAutoPivotEnabled: Boolean = true,
     val neonColorMode: NeonColorMode = NeonColorMode.AUTO,
     val waveCharacter: WaveCharacter = WaveCharacter.DEFAULT,
     val waveEra: WaveEra = WaveEra.ANY,
@@ -834,6 +835,7 @@ class CustomConfigStore(
             put("mascotFolderUri", cfg.mascotFolderUri)
             put("waveCrossfadeEnabled", cfg.waveCrossfadeEnabled)
             put("waveCrossfadeDurationSec", cfg.waveCrossfadeDurationSec)
+            put("waveAutoPivotEnabled", cfg.waveAutoPivotEnabled)
             put("neonColorMode", cfg.neonColorMode.name)
             put("waveCharacter", cfg.waveCharacter.name)
             put("waveEra", cfg.waveEra.name)
@@ -1085,6 +1087,7 @@ class CustomConfigStore(
             mascotFolderUri = obj.optString("mascotFolderUri", defaults.mascotFolderUri),
             waveCrossfadeEnabled = obj.optBoolean("waveCrossfadeEnabled", defaults.waveCrossfadeEnabled),
             waveCrossfadeDurationSec = obj.optInt("waveCrossfadeDurationSec", defaults.waveCrossfadeDurationSec).coerceIn(2, 4),
+            waveAutoPivotEnabled = obj.optBoolean("waveAutoPivotEnabled", defaults.waveAutoPivotEnabled),
             neonColorMode = enumByName(obj.optString("neonColorMode"), defaults.neonColorMode),
             waveCharacter = enumByName(obj.optString("waveCharacter"), defaults.waveCharacter),
             waveEra = enumByName(obj.optString("waveEra"), defaults.waveEra),

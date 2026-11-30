@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 
 package com.metrolist.android.custom
 
@@ -25,6 +25,7 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -38,8 +39,10 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -114,8 +117,10 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -1009,6 +1014,8 @@ fun WaveHomeScreen(
     var phraseRefreshJob by remember { mutableStateOf<Job?>(null) }
     var showWaveSettingsSheet by remember { mutableStateOf(false) }
     var showSourcePickerSheet by remember { mutableStateOf(false) }
+    var pivotPulseTrigger by remember { mutableIntStateOf(0) }
+    val haptic = LocalHapticFeedback.current
 
     val latestMascotEvent by MascotEventPhrases.latestEvent.collectAsState()
     val warmupProgress by WaveRoadWarmupRunner.progress.collectAsState()
@@ -1185,6 +1192,66 @@ fun WaveHomeScreen(
             }
     }
 
+    fun pivotWaveManually() {
+        val conn = playerConnection ?: return
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        pivotPulseTrigger += 1
+        MascotEventPhrases.emit(MascotEventType.MANUAL_PIVOT)
+
+        val startSongId = currentSong?.id
+        val startQueueTitle = conn.queueTitle.value
+        val excludeCurrent = setOfNotNull(startSongId)
+
+        fun canApplyWaveToPlayer(): Boolean {
+            val activeTitle = conn.queueTitle.value
+            val activeSongId = conn.currentSong.value?.id
+            val stillOnStartTrack = activeTitle == startQueueTitle && activeSongId == startSongId
+            val alreadyInWave = activeTitle == "Моя волна"
+            return stillOnStartTrack || alreadyInWave
+        }
+
+        waveGenJob?.cancel()
+        waveGenJob =
+            scope.launch {
+                var earlyStarted = false
+                aiWaveEngine
+                    .generateWaveSongs(
+                        backgroundLabel = false,
+                        pivotVibe = true,
+                        isManualPivot = true,
+                        excludeIds = excludeCurrent,
+                        onEarlyBatchReady = { early ->
+                            if (canApplyWaveToPlayer()) {
+                                earlyStarted = true
+                                conn.playQueue(
+                                    songs = early,
+                                    queueTitle = "Моя волна",
+                                    finite = false,
+                                    forceStartPlaying = true,
+                                )
+                            }
+                        },
+                    ).onSuccess { fresh ->
+                        if (earlyStarted) {
+                            if (conn.queueTitle.value == "Моя волна") {
+                                conn.replaceUpcomingWaveQueue(fresh)
+                            }
+                        } else if (canApplyWaveToPlayer()) {
+                            conn.playQueue(
+                                songs = fresh,
+                                queueTitle = "Моя волна",
+                                finite = false,
+                                forceStartPlaying = true,
+                            )
+                        }
+                    }.onFailure { err ->
+                        if (!earlyStarted && canApplyWaveToPlayer()) {
+                            Toast.makeText(context, err.message ?: "Не удалось развернуть волну", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+            }
+    }
+
     fun resumeOrStartWave() {
         val conn = playerConnection ?: return
         val excludeCurrent = setOfNotNull(currentSong?.id)
@@ -1253,6 +1320,7 @@ fun WaveHomeScreen(
 
     val activeBubbleText =
         when {
+            !eventBubbleText.isNullOrBlank() && latestMascotEvent?.type == MascotEventType.MANUAL_PIVOT -> eventBubbleText
             !waveStatus.isNullOrBlank() -> waveStatus
             isGenerating -> "Подбираю волну…"
             !eventBubbleText.isNullOrBlank() -> eventBubbleText
@@ -1399,7 +1467,9 @@ fun WaveHomeScreen(
                             speechBubbleText = activeBubbleText,
                             onSpeechBubbleClick = ::refreshMascotPhraseOnTap,
                             stageSize = 280.dp,
+                            pivotPulseTrigger = pivotPulseTrigger,
                             onClick = ::startOrToggleWave,
+                            onDoubleClick = ::pivotWaveManually,
                         )
                     }
 
@@ -1426,7 +1496,9 @@ fun WaveHomeScreen(
                         speechBubbleText = activeBubbleText,
                         onSpeechBubbleClick = ::refreshMascotPhraseOnTap,
                         stageSize = 290.dp,
+                        pivotPulseTrigger = pivotPulseTrigger,
                         onClick = ::startOrToggleWave,
+                        onDoubleClick = ::pivotWaveManually,
                     )
 
                     Spacer(modifier = Modifier.height(10.dp))
@@ -1457,6 +1529,10 @@ fun WaveHomeScreen(
                 onApplyOrRefresh = {
                     showWaveSettingsSheet = false
                     regenerateWave()
+                },
+                onPivotWave = {
+                    showWaveSettingsSheet = false
+                    pivotWaveManually()
                 },
                 onStartWarmup = {
                     WaveRoadWarmupRunner.start(aiWaveEngine, targetCount = 28) { res ->
@@ -1926,7 +2002,9 @@ private fun AnimatedWaveMascotStage(
     speechBubbleText: String?,
     onSpeechBubbleClick: () -> Unit,
     stageSize: Dp,
+    pivotPulseTrigger: Int = 0,
     onClick: () -> Unit,
+    onDoubleClick: () -> Unit = {},
 ) {
     val primaryColor = MaterialTheme.colorScheme.primary
     val tertiaryColor = MaterialTheme.colorScheme.tertiary
@@ -1938,6 +2016,22 @@ private fun AnimatedWaveMascotStage(
     val eqBars = remember { FloatArray(28) }
     val eqTick = remember { mutableLongStateOf(0L) }
     val kickCounter = remember { mutableIntStateOf(0) }
+    val pivotSpin = remember { Animatable(0f) }
+    val pivotPop = remember { Animatable(1f) }
+
+    LaunchedEffect(pivotPulseTrigger) {
+        if (pivotPulseTrigger > 0) {
+            launch {
+                pivotPop.snapTo(1f)
+                pivotPop.animateTo(1.12f, tween(130, easing = FastOutSlowInEasing))
+                pivotPop.animateTo(1f, tween(240, easing = FastOutSlowInEasing))
+            }
+            pivotSpin.snapTo(0f)
+            pivotSpin.animateTo(14f, tween(120, easing = FastOutSlowInEasing))
+            pivotSpin.animateTo(-10f, tween(140, easing = FastOutSlowInEasing))
+            pivotSpin.animateTo(0f, tween(180, easing = FastOutSlowInEasing))
+        }
+    }
 
     LaunchedEffect(isPlaying, isStageVisible) {
         if (!isPlaying || !isStageVisible) {
@@ -2073,11 +2167,18 @@ private fun AnimatedWaveMascotStage(
             modifier =
                 Modifier
                     .size(width = stageSize * 1.08f, height = stageSize * 0.96f)
-                    .clickable(
+                    .combinedClickable(
                         interactionSource = tapInteraction,
                         indication = null,
                         onClick = onClick,
-                    ),
+                        onDoubleClick = onDoubleClick,
+                    )
+                    .graphicsLayer {
+                        val pop = pivotPop.value
+                        scaleX = pop
+                        scaleY = pop
+                        rotationZ = pivotSpin.value
+                    },
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val _tick = eqTick.longValue
@@ -2241,7 +2342,6 @@ private fun AnimatedWaveMascotStage(
                 }
             } else {
                 Surface(
-                    onClick = onClick,
                     shape = CircleShape,
                     color = containerColor.copy(alpha = 0.92f),
                     contentColor = onContainerColor,
@@ -2490,6 +2590,7 @@ private fun WaveFilterSheetContent(
     warmupProgress: WaveWarmupProgress,
     onUpdate: ((CustomAppConfig) -> CustomAppConfig) -> Unit,
     onApplyOrRefresh: () -> Unit,
+    onPivotWave: () -> Unit,
     onStartWarmup: () -> Unit,
     onCancelWarmup: () -> Unit,
 ) {
@@ -2503,7 +2604,7 @@ private fun WaveFilterSheetContent(
         when (config.waveEra) {
             WaveEra.ANY ->
                 if (config.waveLanguage == WaveLanguage.ANY) {
-                    "Баланс 50/50 РУ и зарубежка (из них по 25% — не старше 2 лет)"
+                    "Баланс 50/50 РУ и зарубежка в естественном порядке (из них по 25% — не старше 2 лет)"
                 } else {
                     "50% релизов не старше 2 лет + 50% любых годов"
                 }
@@ -2608,6 +2709,26 @@ private fun WaveFilterSheetContent(
                 Text(
                     text = if (hasCustomFilters) "Применить" else "Обновить волну",
                     fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+
+        if (!config.waveAutoPivotEnabled) {
+            if (!config.mascotEnabled) {
+                OutlinedButton(
+                    enabled = !isGenerating,
+                    onClick = onPivotWave,
+                    modifier = Modifier.fillMaxWidth().height(42.dp),
+                ) {
+                    Icon(MetrolistIcons.Rounded.Shuffle, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Развернуть волну")
+                }
+            } else {
+                Text(
+                    text = "Авторазворот выключен • двойной тап по маскоту разворачивает волну",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
@@ -3157,6 +3278,15 @@ fun CustomEngineSettingsContent(
                             description = "Выравнивание громкости между сервисами + антиклип",
                             checked = smartLoudnessEnabled,
                             onCheckedChange = { v -> SmartLoudnessController.setEnabled(context, v) },
+                        ),
+                    )
+                    add(
+                        customSwitchItem(
+                            icon = MetrolistIcons.Rounded.Shuffle,
+                            title = "Авторазворот волны",
+                            description = "Меняет настрой после 5 быстрых скипов подряд • ручной разворот — двойной тап по маскоту",
+                            checked = cfg.waveAutoPivotEnabled,
+                            onCheckedChange = { v -> configStore.update { it.copy(waveAutoPivotEnabled = v) } },
                         ),
                     )
                     add(

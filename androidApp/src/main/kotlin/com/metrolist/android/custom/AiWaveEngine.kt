@@ -332,8 +332,9 @@ class AiWaveEngine(
             artist = artist,
             reaction = if (completed) TrackReactionType.COMPLETED else TrackReactionType.PARTIAL_LISTEN,
         )
+        // Даже частичное прослушивание (>28с) прерывает серию быстрых скипов
+        consecutiveQuickSkips = 0
         if (completed) {
-            consecutiveQuickSkips = 0
             val label = if (artist.isNotBlank()) "$artist — ${song.title}" else song.title
             if (label.isNotBlank()) {
                 synchronized(sessionLock) {
@@ -367,15 +368,18 @@ class AiWaveEngine(
     }
 
     fun shouldTriggerAutoPivot(): Boolean {
+        if (!configStore.current.waveAutoPivotEnabled) return false
         if (consecutiveQuickSkips < AUTO_PIVOT_SKIP_THRESHOLD) return false
         val now = System.currentTimeMillis()
         return (now - lastAutoPivotMs) >= AUTO_PIVOT_COOLDOWN_MS
     }
 
-    fun markAutoPivotTriggered() {
+    fun markAutoPivotTriggered(emitAutoEvent: Boolean = true) {
         consecutiveQuickSkips = 0
         lastAutoPivotMs = System.currentTimeMillis()
-        MascotEventPhrases.emit(MascotEventType.AUTO_PIVOT_SKIPS)
+        if (emitAutoEvent) {
+            MascotEventPhrases.emit(MascotEventType.AUTO_PIVOT_SKIPS)
+        }
     }
 
     fun recordDislike(song: SongItem) {
@@ -439,6 +443,7 @@ class AiWaveEngine(
         count: Int = DEFAULT_WAVE_BATCH_SIZE,
         backgroundLabel: Boolean = false,
         pivotVibe: Boolean = false,
+        isManualPivot: Boolean = false,
         excludeIds: Set<String> = emptySet(),
         onEarlyBatchReady: ((List<SongItem>) -> Unit)? = null,
     ): Result<List<SongItem>> =
@@ -461,6 +466,7 @@ class AiWaveEngine(
                 val wantsStrictModern = effectiveEra == WaveEra.MODERN
                 val wantsFreshQuota = effectiveEra == WaveEra.ANY
                 val includeFreshTag = wantsStrictFresh || wantsFreshQuota
+                val balanceLanguages = seedSong == null && cfg.waveLanguage == WaveLanguage.ANY
 
                 val maxAgeDaysForFresh =
                     when (effectiveEra) {
@@ -469,14 +475,16 @@ class AiWaveEngine(
                         else -> ANY_FRESH_QUOTA_MAX_AGE_DAYS
                     }
 
-                // Берём запас на строгий отсев старья, дизлайков и кулдауна
-                val requestCount =
+                // Берём запас на строгий отсев старья, дизлайков и кулдауна (чётный при 50/50)
+                val rawRequestCount =
                     when (effectiveEra) {
                         WaveEra.FRESH -> (targetCount + 10).coerceAtMost(26)
-                        WaveEra.MODERN -> (targetCount + 6).coerceAtMost(22)
-                        WaveEra.ANY -> (targetCount + 6).coerceAtMost(22)
-                        else -> (targetCount + 4).coerceAtMost(20)
+                        WaveEra.MODERN -> (targetCount + 8).coerceAtMost(24)
+                        WaveEra.ANY -> (targetCount + 8).coerceAtMost(24)
+                        else -> (targetCount + 6).coerceAtMost(22)
                     }
+                val requestCount =
+                    if (balanceLanguages && rawRequestCount % 2 != 0) rawRequestCount + 1 else rawRequestCount
 
                 // В режиме «Свежее» сначала за <=1.5с берём живой пул свежих релизов (кэш/каталог),
                 // чтобы подсказать их Gemini (обходя срез знаний модели) и иметь проверенный запас.
@@ -499,6 +507,8 @@ class AiWaveEngine(
                         seedSong = seedSong,
                         profile = profile,
                         pivotVibe = pivotVibe,
+                        isManualPivot = isManualPivot,
+                        requestCount = requestCount,
                         liveFreshHints = preloadedFreshPool?.suggestions.orEmpty().take(14),
                     )
 
@@ -523,7 +533,7 @@ class AiWaveEngine(
                                         cfg = cfg,
                                         seedSong = seedSong,
                                         maxAgeDays = maxAgeDaysForFresh,
-                                        maxCount = if (wantsFreshQuota) 5 else 3,
+                                        maxCount = if (wantsFreshQuota) 6 else 4,
                                         timeoutMs = 2_000L,
                                     )
                             }
@@ -533,7 +543,7 @@ class AiWaveEngine(
                 val knownReleaseDates = liveFreshResult.releaseDatesByKey
                 val directMixFreshPool =
                     if (cfg.waveMood == WaveMood.ANY && cfg.waveCharacter != WaveCharacter.DISCOVERY) {
-                        liveFreshResult.suggestions.take(if (wantsStrictFresh) 7 else 3)
+                        liveFreshResult.suggestions.take(if (wantsStrictFresh) 8 else 4)
                     } else {
                         emptyList()
                     }
@@ -549,10 +559,22 @@ class AiWaveEngine(
                                     realFreshPool = directMixFreshPool,
                                     forceAllFresh = wantsStrictFresh,
                                 )
-                            val filtered = filterSuggestionsByFeedback(mergedSuggestions, respectPlayedCooldown = true)
+                            val feedbackClean = filterSuggestionsByFeedback(mergedSuggestions, respectPlayedCooldown = true)
+                            val filtered =
+                                if (balanceLanguages) {
+                                    interleaveSuggestionsByLanguage(feedbackClean)
+                                } else {
+                                    feedbackClean
+                                }
 
                             if (onEarlyBatchReady != null && filtered.size >= EARLY_BATCH_TRIGGER_MIN) {
-                                val (starterBatch, tailBatch) = splitStarterAndTailSuggestions(filtered, cfg)
+                                val (starterBatch, rawTailBatch) = splitStarterAndTailSuggestions(filtered, cfg)
+                                val tailBatch =
+                                    if (balanceLanguages) {
+                                        interleaveSuggestionsByLanguage(rawTailBatch)
+                                    } else {
+                                        rawTailBatch
+                                    }
                                 val starterResolved =
                                     resolveWaveCandidates(
                                         suggestions = starterBatch,
@@ -560,6 +582,7 @@ class AiWaveEngine(
                                         strictEra = effectiveEra,
                                         maxAgeDays = maxAgeDaysForFresh,
                                         knownReleaseDates = knownReleaseDates,
+                                        balanceLanguages = balanceLanguages,
                                     ).filter { it.song.id !in excludeIds }
                                         .filter { isCandidateFeedbackClean(it.song, respectPlayedCooldown = true) }
 
@@ -569,6 +592,7 @@ class AiWaveEngine(
                                         cfg = cfg,
                                         strictEra = effectiveEra,
                                         limit = EARLY_STARTER_COUNT,
+                                        enforceStrictLanguageBalance = balanceLanguages,
                                     ).map(::withFallbackCover)
 
                                 if (earlyPicked.size >= 2) {
@@ -584,6 +608,12 @@ class AiWaveEngine(
                                         val art = s.artists.joinToString(", ") { it.name }.trim()
                                         CustomConfigStore.buildTrackKey(art, s.title)
                                     }
+                                val earlyRuCount =
+                                    earlyEmittedSongs.count { s ->
+                                        val art = s.artists.joinToString(", ") { it.name }.trim()
+                                        LocalCensorshipAdvisor.isRussianTrack(art, s.title)
+                                    }
+                                val earlyForeignCount = earlyEmittedSongs.size - earlyRuCount
 
                                 val tailResolved =
                                     if (tailBatch.isNotEmpty()) {
@@ -593,6 +623,7 @@ class AiWaveEngine(
                                             strictEra = effectiveEra,
                                             maxAgeDays = maxAgeDaysForFresh,
                                             knownReleaseDates = knownReleaseDates,
+                                            balanceLanguages = balanceLanguages,
                                         ).filter { it.song.id !in excludeIds && it.song.id !in earlyIds }
                                             .filter { cand ->
                                                 val art = cand.song.artists.joinToString(", ") { it.name }.trim()
@@ -613,6 +644,10 @@ class AiWaveEngine(
                                         cfg = cfg,
                                         strictEra = effectiveEra,
                                         previousArtistKey = earlyEmittedSongs.lastOrNull()?.primaryArtistKey(),
+                                        enforceStrictLanguageBalance = balanceLanguages,
+                                        initialRuCount = earlyRuCount,
+                                        initialForeignCount = earlyForeignCount,
+                                        targetTotalCount = targetCount,
                                     ).map(::withFallbackCover)
 
                                 (earlyEmittedSongs + diversifiedTail)
@@ -626,6 +661,7 @@ class AiWaveEngine(
                                         strictEra = effectiveEra,
                                         maxAgeDays = maxAgeDaysForFresh,
                                         knownReleaseDates = knownReleaseDates,
+                                        balanceLanguages = balanceLanguages,
                                     ).filter { it.song.id !in excludeIds }
                                         .filter { isCandidateFeedbackClean(it.song, respectPlayedCooldown = true) }
 
@@ -633,6 +669,8 @@ class AiWaveEngine(
                                     candidates = resolved,
                                     cfg = cfg,
                                     strictEra = effectiveEra,
+                                    enforceStrictLanguageBalance = balanceLanguages,
+                                    targetTotalCount = targetCount,
                                 ).map(::withFallbackCover)
                                     .take(targetCount)
                             }
@@ -648,12 +686,14 @@ class AiWaveEngine(
                                         strictEra = WaveEra.FRESH,
                                         maxAgeDays = FRESH_MAX_AGE_DAYS,
                                         knownReleaseDates = knownReleaseDates,
+                                        balanceLanguages = balanceLanguages,
                                     ).filter { it.song.id !in excludeIds }
                                         .filter { isCandidateFeedbackClean(it.song, respectPlayedCooldown = true) }
                                 diversifyWaveCandidates(
                                     candidates = freshFallback,
                                     cfg = cfg,
                                     strictEra = WaveEra.FRESH,
+                                    enforceStrictLanguageBalance = balanceLanguages,
                                 ).map(::withFallbackCover)
                                     .take(targetCount)
                             } else {
@@ -704,7 +744,7 @@ class AiWaveEngine(
                 }
 
                 if (pivotVibe) {
-                    markAutoPivotTriggered()
+                    markAutoPivotTriggered(emitAutoEvent = !isManualPivot)
                 }
 
                 if (seedSong == null) {
@@ -962,16 +1002,54 @@ class AiWaveEngine(
         }
 
         val suggestions =
-            langFiltered
-                .shuffled()
-                .map { AiTrackSuggestion(artist = it.artist, title = it.title, isFreshSlot = true) }
-                .let { filterSuggestionsByFeedback(it, respectSessionSkips = true, respectPlayedCooldown = true) }
-                .take(maxCount)
+            if (cfg.waveLanguage == WaveLanguage.ANY) {
+                val ruPool =
+                    langFiltered
+                        .filter { LocalCensorshipAdvisor.isRussianTrack(it.artist, it.title) }
+                        .shuffled()
+                        .map { AiTrackSuggestion(artist = it.artist, title = it.title, isFreshSlot = true) }
+                        .let { filterSuggestionsByFeedback(it, respectSessionSkips = true, respectPlayedCooldown = true) }
+                val foreignPool =
+                    langFiltered
+                        .filterNot { LocalCensorshipAdvisor.isRussianTrack(it.artist, it.title) }
+                        .shuffled()
+                        .map { AiTrackSuggestion(artist = it.artist, title = it.title, isFreshSlot = true) }
+                        .let { filterSuggestionsByFeedback(it, respectSessionSkips = true, respectPlayedCooldown = true) }
+                buildList {
+                    val maxLen = maxOf(ruPool.size, foreignPool.size)
+                    for (i in 0 until maxLen) {
+                        if (size >= maxCount) break
+                        if (i < ruPool.size) add(ruPool[i])
+                        if (size >= maxCount) break
+                        if (i < foreignPool.size) add(foreignPool[i])
+                    }
+                }
+            } else {
+                langFiltered
+                    .shuffled()
+                    .map { AiTrackSuggestion(artist = it.artist, title = it.title, isFreshSlot = true) }
+                    .let { filterSuggestionsByFeedback(it, respectSessionSkips = true, respectPlayedCooldown = true) }
+                    .take(maxCount)
+            }
 
         return LiveFreshPoolResult(
             suggestions = suggestions,
             releaseDatesByKey = dateMap,
         )
+    }
+
+    private fun interleaveSuggestionsByLanguage(suggestions: List<AiTrackSuggestion>): List<AiTrackSuggestion> {
+        if (suggestions.size <= 2) return suggestions
+        val ru = suggestions.filter { LocalCensorshipAdvisor.isRussianTrack(it.artist, it.title) }
+        val foreign = suggestions.filterNot { LocalCensorshipAdvisor.isRussianTrack(it.artist, it.title) }
+        if (ru.isEmpty() || foreign.isEmpty()) return suggestions
+        return buildList(suggestions.size) {
+            val maxLen = maxOf(ru.size, foreign.size)
+            for (i in 0 until maxLen) {
+                if (i < ru.size) add(ru[i])
+                if (i < foreign.size) add(foreign[i])
+            }
+        }
     }
 
     private fun mergeSuggestionsWithFreshPool(
@@ -1003,7 +1081,7 @@ class AiWaveEngine(
         return result
     }
 
-    /** Отбирает сбалансированную стартовую восьмёрку, чтобы первые 3–4 трека сразу отражали нужные квоты. */
+    /** Отбирает сбалансированную стартовую шестёрку, чтобы первые треки сразу отражали нужные квоты 50/50. */
     private fun splitStarterAndTailSuggestions(
         suggestions: List<AiTrackSuggestion>,
         cfg: CustomAppConfig,
@@ -1032,13 +1110,15 @@ class AiWaveEngine(
         }
 
         if (cfg.waveLanguage == WaveLanguage.ANY) {
-            takeMatching(2) { it.isFreshSlot && LocalCensorshipAdvisor.isRussianTrack(it.artist, it.title) }
-            takeMatching(2) { it.isFreshSlot && !LocalCensorshipAdvisor.isRussianTrack(it.artist, it.title) }
-            takeMatching(2) { !it.isFreshSlot && LocalCensorshipAdvisor.isRussianTrack(it.artist, it.title) }
-            takeMatching(2) { !it.isFreshSlot && !LocalCensorshipAdvisor.isRussianTrack(it.artist, it.title) }
+            takeMatching(1) { it.isFreshSlot && LocalCensorshipAdvisor.isRussianTrack(it.artist, it.title) }
+            takeMatching(1) { it.isFreshSlot && !LocalCensorshipAdvisor.isRussianTrack(it.artist, it.title) }
+            takeMatching(1) { !it.isFreshSlot && LocalCensorshipAdvisor.isRussianTrack(it.artist, it.title) }
+            takeMatching(1) { !it.isFreshSlot && !LocalCensorshipAdvisor.isRussianTrack(it.artist, it.title) }
+            takeMatching(1) { LocalCensorshipAdvisor.isRussianTrack(it.artist, it.title) }
+            takeMatching(1) { !LocalCensorshipAdvisor.isRussianTrack(it.artist, it.title) }
         } else {
-            takeMatching(4) { it.isFreshSlot }
-            takeMatching(4) { !it.isFreshSlot }
+            takeMatching(3) { it.isFreshSlot }
+            takeMatching(3) { !it.isFreshSlot }
         }
 
         for (i in suggestions.indices) {
@@ -1055,6 +1135,7 @@ class AiWaveEngine(
         cfg: CustomAppConfig,
         strictEra: WaveEra,
         limit: Int,
+        enforceStrictLanguageBalance: Boolean = cfg.waveLanguage == WaveLanguage.ANY,
     ): List<SongItem> {
         val eligible = filterByEraFreshness(candidates, strictEra)
         if (eligible.isEmpty()) return emptyList()
@@ -1062,6 +1143,7 @@ class AiWaveEngine(
             candidates = eligible,
             cfg = cfg,
             strictEra = strictEra,
+            enforceStrictLanguageBalance = enforceStrictLanguageBalance,
         ).take(limit)
     }
 
@@ -1265,6 +1347,10 @@ class AiWaveEngine(
         cfg: CustomAppConfig,
         strictEra: WaveEra,
         previousArtistKey: String? = null,
+        enforceStrictLanguageBalance: Boolean = cfg.waveLanguage == WaveLanguage.ANY,
+        initialRuCount: Int = 0,
+        initialForeignCount: Int = 0,
+        targetTotalCount: Int? = null,
     ): List<SongItem> {
         val langFiltered =
             candidates
@@ -1375,28 +1461,92 @@ class AiWaveEngine(
             return null
         }
 
-        val balanceBothLanguages = cfg.waveLanguage == WaveLanguage.ANY
-        while (freshRu.isNotEmpty() || freshForeign.isNotEmpty() || otherRu.isNotEmpty() || otherForeign.isNotEmpty()) {
-            var addedAny = false
-            if (balanceBothLanguages) {
-                // Цикл из 4 слотов: 25% свежее РУ → 25% свежая зарубежка → 25% РУ → 25% зарубежка
-                pickFromAny(freshRu, otherRu, freshForeign, otherForeign)?.let {
-                    result.add(it)
-                    addedAny = true
+        val balanceBothLanguages = enforceStrictLanguageBalance && cfg.waveLanguage == WaveLanguage.ANY
+        val availRu = freshRu.size + otherRu.size
+        val availForeign = freshForeign.size + otherForeign.size
+        val hasBothSides = (availRu + initialRuCount > 0) && (availForeign + initialForeignCount > 0)
+
+        if (balanceBothLanguages && hasBothSides) {
+            // Гарантируем ровную долю 50/50 по объёму выборки, но без искусственного чередования «через один»
+            val maxBalancedTotal = minOf(initialRuCount + availRu, initialForeignCount + availForeign)
+            val desiredEach =
+                targetTotalCount?.let { total ->
+                    minOf(maxBalancedTotal, (total + 1) / 2)
+                } ?: maxBalancedTotal
+            var ruRemaining = (desiredEach - initialRuCount).coerceIn(0, availRu)
+            var foreignRemaining = (desiredEach - initialForeignCount).coerceIn(0, availForeign)
+            if (targetTotalCount != null && targetTotalCount % 2 != 0 &&
+                (initialRuCount + initialForeignCount + ruRemaining + foreignRemaining) > targetTotalCount
+            ) {
+                if (foreignRemaining > ruRemaining) {
+                    foreignRemaining -= 1
+                } else if (ruRemaining > 0) {
+                    ruRemaining -= 1
                 }
-                pickFromAny(freshForeign, otherForeign, freshRu, otherRu)?.let {
-                    result.add(it)
-                    addedAny = true
+            }
+
+            var ruFreshTurn = true
+            var foreignFreshTurn = true
+            var lastWasRu: Boolean? = null
+            var consecutiveSameLang = 0
+
+            fun takeRu(): SongItem? {
+                if (ruRemaining <= 0) return null
+                val picked =
+                    if (ruFreshTurn) {
+                        pickFromAny(freshRu, otherRu)
+                    } else {
+                        pickFromAny(otherRu, freshRu)
+                    }
+                if (picked != null) {
+                    ruRemaining -= 1
+                    ruFreshTurn = !ruFreshTurn
                 }
-                pickFromAny(otherRu, freshRu, otherForeign, freshForeign)?.let {
-                    result.add(it)
-                    addedAny = true
+                return picked
+            }
+
+            fun takeForeign(): SongItem? {
+                if (foreignRemaining <= 0) return null
+                val picked =
+                    if (foreignFreshTurn) {
+                        pickFromAny(freshForeign, otherForeign)
+                    } else {
+                        pickFromAny(otherForeign, freshForeign)
+                    }
+                if (picked != null) {
+                    foreignRemaining -= 1
+                    foreignFreshTurn = !foreignFreshTurn
                 }
-                pickFromAny(otherForeign, freshForeign, otherRu, freshRu)?.let {
-                    result.add(it)
-                    addedAny = true
+                return picked
+            }
+
+            while (ruRemaining > 0 || foreignRemaining > 0) {
+                val pickRuSide =
+                    when {
+                        ruRemaining <= 0 -> false
+                        foreignRemaining <= 0 -> true
+                        consecutiveSameLang >= 2 && lastWasRu == true -> false
+                        consecutiveSameLang >= 2 && lastWasRu == false -> true
+                        else -> kotlin.random.Random.nextInt(ruRemaining + foreignRemaining) < ruRemaining
+                    }
+                val chosen =
+                    if (pickRuSide) {
+                        takeRu()?.let { it to true } ?: takeForeign()?.let { it to false }
+                    } else {
+                        takeForeign()?.let { it to false } ?: takeRu()?.let { it to true }
+                    } ?: break
+
+                result.add(chosen.first)
+                if (lastWasRu == chosen.second) {
+                    consecutiveSameLang += 1
+                } else {
+                    lastWasRu = chosen.second
+                    consecutiveSameLang = 1
                 }
-            } else {
+            }
+        } else {
+            while (freshRu.isNotEmpty() || freshForeign.isNotEmpty() || otherRu.isNotEmpty() || otherForeign.isNotEmpty()) {
+                var addedAny = false
                 // Один язык: чередуем 50% свежего и 50% остального
                 pickFromAny(freshRu, freshForeign, otherRu, otherForeign)?.let {
                     result.add(it)
@@ -1406,12 +1556,13 @@ class AiWaveEngine(
                     result.add(it)
                     addedAny = true
                 }
+                if (!addedAny) break
             }
-            if (!addedAny) break
         }
 
+        val minKeep = if (balanceBothLanguages && hasBothSides) minOf(usable.size, 6) else minOf(usable.size, 8)
         val leftovers = (freshRu + freshForeign + otherRu + otherForeign).toMutableList()
-        while (result.size < minOf(usable.size, 8) && leftovers.isNotEmpty()) {
+        while (result.size < minKeep && leftovers.isNotEmpty()) {
             val nonConsecIdx = leftovers.indexOfFirst { it.song.primaryArtistKey() != lastArtistKey() }
             val picked = if (nonConsecIdx >= 0) leftovers.removeAt(nonConsecIdx) else leftovers.removeAt(0)
             result.add(picked.song)
@@ -1490,6 +1641,8 @@ class AiWaveEngine(
         seedSong: SongItem?,
         profile: StructuredTasteProfile,
         pivotVibe: Boolean,
+        isManualPivot: Boolean = false,
+        requestCount: Int = DEFAULT_WAVE_BATCH_SIZE,
         liveFreshHints: List<AiTrackSuggestion> = emptyList(),
     ): String {
         val nowMs = System.currentTimeMillis()
@@ -1498,6 +1651,8 @@ class AiWaveEngine(
         val oneYearAgoStr = fmt.format(Date(nowMs - FRESH_MAX_AGE_DAYS * DAY_MS))
         val twoYearsAgoStr = fmt.format(Date(nowMs - ANY_FRESH_QUOTA_MAX_AGE_DAYS * DAY_MS))
         val fiveYearsAgoStr = fmt.format(Date(nowMs - MODERN_MAX_AGE_DAYS * DAY_MS))
+        val ruTarget = requestCount / 2
+        val foreignTarget = requestCount - ruTarget
 
         return buildString {
             appendLine("Текущая дата: $todayStr.")
@@ -1515,7 +1670,11 @@ class AiWaveEngine(
 
             if (pivotVibe) {
                 appendLine()
-                appendLine("ВАЖНЫЙ ПОВОРОТ НАСТРОЕНИЯ: пользователь только что пропустил несколько треков подряд. Смени темп, энергетику и поджанр на ДРУГОЙ срез вкуса пользователя из его профиля (сохраняя заданные фильтры языка/настроения/эпохи).")
+                if (isManualPivot) {
+                    appendLine("ВАЖНЫЙ ПОВОРОТ НАСТРОЕНИЯ: пользователь вручную развернул волну. Смени темп, энергетику и поджанр на ДРУГОЙ заметно отличающийся срез вкуса пользователя из его профиля (сохраняя заданные фильтры языка/настроения/эпохи).")
+                } else {
+                    appendLine("ВАЖНЫЙ ПОВОРОТ НАСТРОЕНИЯ: пользователь пропустил несколько треков подряд. Смени темп, энергетику и поджанр на ДРУГОЙ срез вкуса пользователя из его профиля (сохраняя заданные фильтры языка/настроения/эпохи).")
+                }
             }
 
             if (seedSong == null && cfg.waveMood == WaveMood.ANY) {
@@ -1548,7 +1707,7 @@ class AiWaveEngine(
                     appendLine("• Ядро любимых артистов: ${profile.topArtists.joinToString(", ")}.")
                 }
                 if (profile.graphNeighborHints.isNotEmpty()) {
-                    appendLine("• Соседи по графу сцены (Last.fm similar / фиты — используй для ~60% слотов): ${profile.graphNeighborHints.joinToString(", ")}.")
+                    appendLine("• Соседи по графу сцены (Last.fm similar / фиты — используй как ориентир по сцене, НЕ нарушая квоту языка): ${profile.graphNeighborHints.joinToString(", ")}.")
                 }
                 if (profile.extraContextTracks.isNotEmpty()) {
                     appendLine("• Дополнительный контекст вкуса: ${profile.extraContextTracks.joinToString("; ")}.")
@@ -1574,11 +1733,16 @@ class AiWaveEngine(
                     }
                     WaveEra.ANY -> {
                         if (cfg.waveLanguage == WaveLanguage.ANY) {
-                            appendLine("КВОТЫ БАЛАНСА И СВЕЖЕСТИ (ОБЯЗАТЕЛЬНО): общий баланс ровно ~50% русскоязычных и ~50% зарубежных треков ТОГО ЖЕ поджанра, энергии и звучания:")
-                            appendLine("• 25% — свежие русские релизы не старше 2 лет (с $twoYearsAgoStr по $todayStr, ставь \"fresh\":true);")
-                            appendLine("• 25% — свежие зарубежные релизы не старше 2 лет (с $twoYearsAgoStr по $todayStr, ставь \"fresh\":true);")
-                            appendLine("• 25% — русские треки любых годов под вкус (\"fresh\":false);")
-                            appendLine("• 25% — зарубежные треки любых годов под вкус (\"fresh\":false).")
+                            val freshRuTarget = ruTarget / 2
+                            val freshForeignTarget = foreignTarget / 2
+                            val otherRuTarget = ruTarget - freshRuTarget
+                            val otherForeignTarget = foreignTarget - freshForeignTarget
+                            appendLine("КВОТЫ БАЛАНСА И СВЕЖЕСТИ (СТРОГО ОБЯЗАТЕЛЬНО): из $requestCount треков выдай РОВНО $ruTarget русскоязычных и $foreignTarget зарубежных треков (в естественном перемешанном порядке, без искусственного чередования через один) ТОГО ЖЕ поджанра, энергии и звучания:")
+                            appendLine("• $freshRuTarget — свежие русские релизы не старше 2 лет (с $twoYearsAgoStr по $todayStr, ставь \"fresh\":true);")
+                            appendLine("• $freshForeignTarget — свежие зарубежные релизы не старше 2 лет (с $twoYearsAgoStr по $todayStr, ставь \"fresh\":true);")
+                            appendLine("• $otherRuTarget — русские треки любых годов под вкус (\"fresh\":false);")
+                            appendLine("• $otherForeignTarget — зарубежные треки любых годов под вкус (\"fresh\":false).")
+                            appendLine("НЕ заменяй русские слоты зарубежными, даже если в графе соседей больше западных артистов.")
                         } else {
                             appendLine("КВОТА СВЕЖЕСТИ: 50% треков должны быть релизами не старше 2 лет (с $twoYearsAgoStr по $todayStr, ставь \"fresh\":true), остальные 50% — любых годов (\"fresh\":false).")
                         }
@@ -1587,7 +1751,7 @@ class AiWaveEngine(
                 }
 
                 if (cfg.waveLanguage == WaveLanguage.ANY && cfg.waveEra != WaveEra.ANY) {
-                    appendLine("По языку: держи баланс ~50% русскоязычных и ~50% зарубежных треков ТОЛЬКО того же поджанра, энергии и звучания (если в ядре рэп/трэп/фонк/клуб — давай близкий зарубежный рэп/трэп/фонк/электронику, а не случайный поп, рок или инди).")
+                    appendLine("По языку (СТРОГО ОБЯЗАТЕЛЬНО): из $requestCount треков выдай РОВНО $ruTarget русскоязычных и $foreignTarget зарубежных (в естественном перемешанном порядке) ТОЛЬКО того же поджанра, энергии и звучания (если в ядре рэп/трэп/фонк/клуб — давай близкий зарубежный рэп/трэп/фонк/электронику, а не случайный поп, рок или инди). НЕ заменяй русские слоты зарубежными.")
                 }
             }
 
@@ -1802,11 +1966,15 @@ class AiWaveEngine(
             }
             val lastFmKey = cfg.lastFmApiKey.trim()
             if (lastFmKey.isNotBlank()) {
+                val ruAnchors = topArtists.filter { LocalCensorshipAdvisor.isRussianTrack(it, "") }.shuffled().take(2)
+                val foreignAnchors = topArtists.filterNot { LocalCensorshipAdvisor.isRussianTrack(it, "") }.shuffled().take(2)
                 val seedForGraph =
                     (
-                        sessionPositives.mapNotNull { it.substringBefore(" — ", "").trim().takeIf(String::isNotBlank) } +
+                        sessionPositives.mapNotNull { it.substringBefore(" — ", "").trim().takeIf(String::isNotBlank) }.take(1) +
+                            ruAnchors +
+                            foreignAnchors +
                             topArtists.shuffled().take(3)
-                    ).distinct().take(3)
+                    ).distinct().take(4)
                 try {
                     withTimeoutOrNull(1_800L) {
                         coroutineScope {
@@ -1829,12 +1997,27 @@ class AiWaveEngine(
                 }
             }
 
+            val balancedGraphNeighbors =
+                if (cfg.waveLanguage == WaveLanguage.ANY) {
+                    val ruN = graphNeighbors.filter { LocalCensorshipAdvisor.isRussianTrack(it, "") }.take(6)
+                    val enN = graphNeighbors.filterNot { LocalCensorshipAdvisor.isRussianTrack(it, "") }.take(6)
+                    buildList {
+                        val maxN = maxOf(ruN.size, enN.size)
+                        for (i in 0 until maxN) {
+                            if (i < ruN.size) add(ruN[i])
+                            if (i < enN.size) add(enN[i])
+                        }
+                    }
+                } else {
+                    graphNeighbors.take(12)
+                }
+
             StructuredTasteProfile(
                 coreRecentTracks = coreRecent.take(14),
                 topArtists = topArtists,
                 extraContextTracks = extraContextPool,
                 sessionPositiveTracks = sessionPositives,
-                graphNeighborHints = graphNeighbors.take(12),
+                graphNeighborHints = balancedGraphNeighbors,
             )
         }
 
@@ -1857,11 +2040,12 @@ class AiWaveEngine(
         strictEra: WaveEra,
         maxAgeDays: Int,
         knownReleaseDates: Map<String, Pair<Int?, Long?>> = emptyMap(),
+        balanceLanguages: Boolean = false,
     ): List<ResolvedWaveCandidate> =
         coroutineScope {
             val found = mutableListOf<ResolvedWaveCandidate>()
             val seenKeys = HashSet<String>()
-            val cap = suggestions.take(maxResults + 10)
+            val cap = suggestions.take(maxResults + if (balanceLanguages) 16 else 10)
 
             for (batch in cap.chunked(RESOLVE_CONCURRENCY)) {
                 val batchResults =
@@ -1885,14 +2069,23 @@ class AiWaveEngine(
                     }
                 }
 
-                // Не тратим лишние сетевые запросы, если уже набрали нужный запас
-                val validCount =
+                // Не тратим лишние сетевые запросы, если уже набрали нужный запас (с учётом баланса РУ/зарубежки)
+                val validFound =
                     if (strictEra == WaveEra.FRESH || strictEra == WaveEra.MODERN) {
-                        found.count { !it.knownStale }
+                        found.filter { !it.knownStale }
                     } else {
-                        found.size
+                        found
                     }
-                if (validCount >= maxResults) break
+                val hasEnough =
+                    if (balanceLanguages) {
+                        val needEach = (maxResults / 2).coerceAtLeast(2)
+                        validFound.size >= maxResults &&
+                            validFound.count { it.isRu } >= needEach &&
+                            validFound.count { !it.isRu } >= needEach
+                    } else {
+                        validFound.size >= maxResults
+                    }
+                if (hasEnough) break
             }
             found
         }
@@ -2284,7 +2477,7 @@ class AiWaveEngine(
         private const val MAX_WAVE_BATCH_SIZE = 18
         private const val RESOLVE_CONCURRENCY = 8
         private const val EARLY_BATCH_TRIGGER_MIN = 4
-        private const val EARLY_BATCH_CANDIDATES = 5
+        private const val EARLY_BATCH_CANDIDATES = 6
         private const val EARLY_STARTER_COUNT = 2
         private const val FRESH_MAX_AGE_DAYS = 366 // до 1 года (фильтр «Свежее»)
         private const val ANY_FRESH_QUOTA_MAX_AGE_DAYS = 731 // до 2 лет (квота 25/25 в «Любой»)
@@ -2292,7 +2485,7 @@ class AiWaveEngine(
         private const val DAY_MS = 24L * 3600L * 1_000L
         private const val SESSION_SKIP_COOLDOWN_MS = 210 * 60 * 1_000L // 3.5 часа
         private const val DISLIKE_SKIP_DEDUP_WINDOW_MS = 15_000L
-        private const val AUTO_PIVOT_SKIP_THRESHOLD = 3
+        private const val AUTO_PIVOT_SKIP_THRESHOLD = 5
         private const val AUTO_PIVOT_COOLDOWN_MS = 75_000L
 
         @Volatile
