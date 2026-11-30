@@ -68,116 +68,16 @@ internal fun SettingsUiRegistryBuilder.registerContentSettings(host: SharedSetti
                 )
             }
         }
-        val contentLanguageChoices = host.hostChoices[SettingsHostChoice.CONTENT_LANGUAGE].orEmpty()
-        val contentCountryChoices = host.hostChoices[SettingsHostChoice.CONTENT_COUNTRY].orEmpty()
         val appLanguageChoices = host.hostChoices[SettingsHostChoice.APP_LANGUAGE].orEmpty()
-        if (contentLanguageChoices.isNotEmpty() || contentCountryChoices.isNotEmpty() || appLanguageChoices.isNotEmpty()) {
+        if (appLanguageChoices.isNotEmpty()) {
             group("localization", stringResource(Res.string.settings_localization)) {
-                if (contentLanguageChoices.isNotEmpty()) {
-                    choice(
-                        id = "contentLanguage",
-                        title = stringResource(Res.string.settings_content_language),
-                        valueLabel =
-                            contentLanguageChoices.firstOrNull { it.id == settings.contentLanguage }?.label ?: settings.contentLanguage,
-                        choices = contentLanguageChoices,
-                        selectedChoiceId = settings.contentLanguage,
-                        description = stringResource(Res.string.settings_content_language_summary),
-                    ) { host.onHostChoiceSelected(SettingsHostChoice.CONTENT_LANGUAGE, it) }
-                }
-                if (contentCountryChoices.isNotEmpty()) {
-                    choice(
-                        id = "contentCountry",
-                        title = stringResource(Res.string.settings_content_country),
-                        valueLabel =
-                            contentCountryChoices.firstOrNull { it.id == settings.contentCountry }?.label ?: settings.contentCountry,
-                        choices = contentCountryChoices,
-                        selectedChoiceId = settings.contentCountry,
-                        description = stringResource(Res.string.settings_content_country_summary),
-                    ) { host.onHostChoiceSelected(SettingsHostChoice.CONTENT_COUNTRY, it) }
-                }
-                if (appLanguageChoices.isNotEmpty()) {
-                    choice(
-                        id = "appLanguage",
-                        title = stringResource(Res.string.app_language),
-                        valueLabel = appLanguageChoices.firstOrNull { it.id == settings.appLanguage }?.label ?: settings.appLanguage,
-                        choices = appLanguageChoices,
-                        selectedChoiceId = settings.appLanguage,
-                    ) { host.onHostChoiceSelected(SettingsHostChoice.APP_LANGUAGE, it) }
-                }
-            }
-        }
-        group("filtering", stringResource(Res.string.content_filters_filtering)) {
-            switch(
-                id = "blockAiArtists",
-                title = stringResource(Res.string.block_ai_slop_artists),
-                description = blocklistDescription,
-                annotatedDescription = blocklistLink,
-                checked = settings.blockAiSlopArtists,
-            ) {
-                settings.blockAiSlopArtists = it
-                BlockedContent.contentFiltersChanged()
-                if (it) scope.launch { BlockedContent.refreshAiSlopBlocklist(force = true) }
-                host.onSettingChanged(SettingsChangeEffect.CONTENT, null)
-            }
-            switch(
-                id = "hideVideoSongs",
-                title = stringResource(Res.string.hide_video_songs),
-                description = stringResource(Res.string.hide_video_songs_desc),
-                checked = settings.hideVideoSongs,
-            ) {
-                settings.hideVideoSongs = it
-                BlockedContent.contentFiltersChanged()
-                host.onSettingChanged(SettingsChangeEffect.CONTENT, null)
-            }
-            switch(
-                id = "hideNonMusicalVideos",
-                title = stringResource(Res.string.hide_non_musical_videos),
-                description = stringResource(Res.string.hide_non_musical_videos_desc),
-                checked = settings.hideNonMusicalVideos,
-            ) {
-                settings.hideNonMusicalVideos = it
-                BlockedContent.contentFiltersChanged()
-                host.onSettingChanged(SettingsChangeEffect.CONTENT, null)
-            }
-            switch(
-                id = "hideShortSongs",
-                title = stringResource(Res.string.hide_short_songs),
-                description = stringResource(Res.string.hide_short_songs_desc),
-                checked = settings.hideShortSongs,
-            ) {
-                settings.hideShortSongs = it
-                BlockedContent.contentFiltersChanged()
-                host.onSettingChanged(SettingsChangeEffect.CONTENT, null)
-            }
-            slider(
-                id = "minimumDuration",
-                title = stringResource(Res.string.minimum_song_duration),
-                description =
-                    if (settings.hideShortSongs) {
-                        stringResource(Res.string.minimum_song_duration_desc, settings.minimumSongDurationSeconds)
-                    } else {
-                        stringResource(Res.string.settings_requires_enabled, stringResource(Res.string.hide_short_songs))
-                    },
-                enabled = settings.hideShortSongs,
-                valueLabel = stringResource(Res.string.settings_seconds_value, settings.minimumSongDurationSeconds),
-                value = settings.minimumSongDurationSeconds.toFloat(),
-                range = 15f..180f,
-                steps = 10,
-                valueFormatter = { stringResource(Res.string.settings_seconds_value, it.roundToInt()) },
-            ) {
-                settings.minimumSongDurationSeconds = it.roundToInt()
-                BlockedContent.contentFiltersChanged()
-                host.onSettingChanged(SettingsChangeEffect.CONTENT, null)
-            }
-            switch(
-                id = "hidePodcasts",
-                title = stringResource(Res.string.hide_podcasts),
-                description = stringResource(Res.string.hide_podcasts_desc),
-                checked = settings.hidePodcasts,
-            ) {
-                settings.hidePodcasts = it
-                BlockedContent.contentFiltersChanged()
-                host.onSettingChanged(SettingsChangeEffect.CONTENT, null)
+                choice(
+                    id = "appLanguage",
+                    title = stringResource(Res.string.app_language),
+                    valueLabel = appLanguageChoices.firstOrNull { it.id == settings.appLanguage }?.label ?: settings.appLanguage,
+                    choices = appLanguageChoices,
+                    selectedChoiceId = settings.appLanguage,
+                ) { host.onHostChoiceSelected(SettingsHostChoice.APP_LANGUAGE, it) }
             }
         }
         val artistIconSourceChoices = host.hostChoices[SettingsHostChoice.ARTIST_ICON_SOURCE].orEmpty()
@@ -231,22 +131,6 @@ internal fun SettingsUiRegistryBuilder.registerContentSettings(host: SharedSetti
                 checked = settings.showCachedPlaylist,
             ) {
                 settings.showCachedPlaylist = it
-            }
-        }
-        if (host.homeSections.isNotEmpty()) {
-            group(
-                id = "homeSections",
-                title = stringResource(Res.string.settings_home_sections),
-                description = stringResource(Res.string.settings_home_sections_description),
-            ) {
-                host.homeSections.forEach { section ->
-                    switch(
-                        id = "homeSection:${section.id}",
-                        title = section.title,
-                        description = section.description,
-                        checked = section.visible,
-                    ) { visible -> host.onHomeSectionVisibilityChanged(section.preferenceKey, visible) }
-                }
             }
         }
     }
