@@ -97,6 +97,10 @@ class AiWaveEngine(
     private val _isGeneratingWave = MutableStateFlow(false)
     val isGeneratingWave: StateFlow<Boolean> = _isGeneratingWave.asStateFlow()
 
+    /** true только при явном старте/смене фильтров/развороте — фоновая дозагрузка хвоста идёт бесшумно. */
+    private val _isForegroundWaveLoading = MutableStateFlow(false)
+    val isForegroundWaveLoading: StateFlow<Boolean> = _isForegroundWaveLoading.asStateFlow()
+
     private val _statusText = MutableStateFlow<String?>(null)
     val statusText: StateFlow<String?> = _statusText.asStateFlow()
 
