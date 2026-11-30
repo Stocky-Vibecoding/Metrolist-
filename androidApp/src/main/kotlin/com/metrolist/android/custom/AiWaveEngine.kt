@@ -215,15 +215,42 @@ class AiWaveEngine(
             }
         }
 
-        // 1. В режиме «Свежее» берём проверенные новинки из загруженного снимка каталогов
+        // 1. В режиме «Свежее» берём ТОЛЬКО подтверждённо свежие новинки (<= 1 года) из всех витрин, сбалансированно РУ/зарубежка
         if (cfg.waveEra == WaveEra.FRESH) {
             val snap = CustomCatalogProvider.homeSnapshot.value
-            val freshCatalog =
-                (snap.yandexPremiereTracks + snap.releaseRadar + snap.yandexNewReleases)
-                    .filter { WaveQualityValidator.isRealCatalogTrack(it) }
-                    .shuffled()
-                    .map { it.toSongItem() }
-            tryAdd(freshCatalog, respectCooldown = true)
+            val verifiedFresh =
+                (
+                    snap.deezerNewReleases +
+                        snap.yandexNewReleases +
+                        snap.releaseRadar +
+                        snap.yandexPremiereTracks +
+                        snap.deezerChart +
+                        snap.yandexChart
+                ).filter { tr ->
+                    WaveQualityValidator.isRealCatalogTrack(tr) &&
+                        WaveQualityValidator
+                            .evaluateEra(
+                                earliestDateMs = tr.releaseDateMs,
+                                earliestYear = tr.releaseYear,
+                                era = WaveEra.FRESH,
+                                maxAgeDays = FRESH_MAX_AGE_DAYS,
+                            ).verifiedMatch
+                }
+            val orderedFresh =
+                if (cfg.waveLanguage == WaveLanguage.ANY) {
+                    val ruList = verifiedFresh.filter { LocalCensorshipAdvisor.isRussianTrack(it.artist, it.title) }.shuffled()
+                    val foreignList = verifiedFresh.filterNot { LocalCensorshipAdvisor.isRussianTrack(it.artist, it.title) }.shuffled()
+                    buildList {
+                        val maxLen = maxOf(ruList.size, foreignList.size)
+                        for (i in 0 until maxLen) {
+                            if (i < ruList.size) add(ruList[i])
+                            if (i < foreignList.size) add(foreignList[i])
+                        }
+                    }
+                } else {
+                    verifiedFresh.shuffled()
+                }
+            tryAdd(orderedFresh.map { it.toSongItem() }, respectCooldown = true)
             return pool
         }
 
