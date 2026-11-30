@@ -1013,8 +1013,16 @@ fun WaveHomeScreen(
     val latestMascotEvent by MascotEventPhrases.latestEvent.collectAsState()
     val warmupProgress by WaveRoadWarmupRunner.progress.collectAsState()
 
-    val isMascotVideoActive =
-        isScreenActive && !showWaveSettingsSheet && !showSourcePickerSheet
+    val rawVideoActive = isScreenActive && !showWaveSettingsSheet && !showSourcePickerSheet
+    var isMascotVideoActive by remember { mutableStateOf(rawVideoActive) }
+    LaunchedEffect(rawVideoActive) {
+        if (!rawVideoActive) {
+            isMascotVideoActive = false
+        } else {
+            delay(260L)
+            isMascotVideoActive = true
+        }
+    }
 
     fun currentMascotMoodLabel(): String =
         listOfNotNull(
