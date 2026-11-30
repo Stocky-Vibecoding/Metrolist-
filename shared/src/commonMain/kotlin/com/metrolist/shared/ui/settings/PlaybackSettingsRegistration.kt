@@ -95,7 +95,7 @@ internal fun SettingsUiRegistryBuilder.registerPlaybackSettings(host: SharedSett
                 range = 5f..30f,
                 steps = 4,
             ) { settings.seekDurationSeconds = it.roundToInt() }
-            if (host.platform != SettingsPlatform.DESKTOP) {
+            if (host.platform != SettingsPlatform.DESKTOP && host.platform != SettingsPlatform.ANDROID) {
                 switch(
                     id = "seekExtraSeconds",
                     title = stringResource(Res.string.seek_seconds_addup),
@@ -103,25 +103,19 @@ internal fun SettingsUiRegistryBuilder.registerPlaybackSettings(host: SharedSett
                     checked = settings.seekExtraSeconds,
                 ) { settings.seekExtraSeconds = it }
             }
-            switch(
-                id = "varispeed",
-                title = stringResource(Res.string.varispeed),
-                description = stringResource(Res.string.varispeed_description),
-                checked = settings.varispeed,
-            ) { enabled ->
-                settings.varispeed = enabled
-                if (enabled) {
-                    settings.playbackPitch = settings.playbackSpeed
-                    host.onFloatSettingChanged(SettingsChangeEffect.PLAYBACK_PITCH, settings.playbackPitch)
-                }
-            }
-            if (host.platform == SettingsPlatform.ANDROID) {
+            if (host.platform != SettingsPlatform.ANDROID) {
                 switch(
-                    id = "audioTrackPlaybackParams",
-                    title = stringResource(Res.string.audio_track_playback_params),
-                    description = stringResource(Res.string.audio_track_playback_params_description),
-                    checked = settings.audioTrackPlaybackParams,
-                ) { settings.audioTrackPlaybackParams = it }
+                    id = "varispeed",
+                    title = stringResource(Res.string.varispeed),
+                    description = stringResource(Res.string.varispeed_description),
+                    checked = settings.varispeed,
+                ) { enabled ->
+                    settings.varispeed = enabled
+                    if (enabled) {
+                        settings.playbackPitch = settings.playbackSpeed
+                        host.onFloatSettingChanged(SettingsChangeEffect.PLAYBACK_PITCH, settings.playbackPitch)
+                    }
+                }
             }
             if (host.platform == SettingsPlatform.DESKTOP) {
                 val playbackSpeed = host.playbackSpeedOverride ?: settings.playbackSpeed
