@@ -639,7 +639,9 @@ class AiWaveEngine(
                                 if (earlyPicked.size >= 2) {
                                     earlyEmittedSongs = earlyPicked
                                     isEarlyBatchPending = true
-                                    _statusText.value = null
+                                    if (showUiProgress) {
+                                        _statusText.value = null
+                                    }
                                     onEarlyBatchReady(earlyPicked)
                                 }
 
