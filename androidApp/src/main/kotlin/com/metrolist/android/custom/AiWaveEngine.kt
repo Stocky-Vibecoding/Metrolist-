@@ -519,10 +519,10 @@ class AiWaveEngine(
                 // Берём запас на строгий отсев старья, дизлайков и кулдауна (чётный при 50/50)
                 val rawRequestCount =
                     when (effectiveEra) {
-                        WaveEra.FRESH -> (targetCount + 10).coerceAtMost(26)
-                        WaveEra.MODERN -> (targetCount + 8).coerceAtMost(24)
-                        WaveEra.ANY -> (targetCount + 8).coerceAtMost(24)
-                        else -> (targetCount + 6).coerceAtMost(22)
+                        WaveEra.FRESH -> (targetCount + 12).coerceAtMost(30)
+                        WaveEra.MODERN -> (targetCount + 10).coerceAtMost(28)
+                        WaveEra.ANY -> (targetCount + 10).coerceAtMost(28)
+                        else -> (targetCount + 8).coerceAtMost(24)
                     }
                 val requestCount =
                     if (balanceLanguages && rawRequestCount % 2 != 0) rawRequestCount + 1 else rawRequestCount
