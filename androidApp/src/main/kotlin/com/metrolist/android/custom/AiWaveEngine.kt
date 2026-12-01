@@ -1552,22 +1552,26 @@ class AiWaveEngine(
         val hasBothSides = (availRu + initialRuCount > 0) && (availForeign + initialForeignCount > 0)
 
         if (balanceBothLanguages && hasBothSides) {
-            // Гарантируем ровную долю 50/50 по объёму выборки, но без искусственного чередования «через один»
-            val maxBalancedTotal = minOf(initialRuCount + availRu, initialForeignCount + availForeign)
-            val desiredEach =
-                targetTotalCount?.let { total ->
-                    minOf(maxBalancedTotal, (total + 1) / 2)
-                } ?: maxBalancedTotal
-            var ruRemaining = (desiredEach - initialRuCount).coerceIn(0, availRu)
-            var foreignRemaining = (desiredEach - initialForeignCount).coerceIn(0, availForeign)
-            if (targetTotalCount != null && targetTotalCount % 2 != 0 &&
-                (initialRuCount + initialForeignCount + ruRemaining + foreignRemaining) > targetTotalCount
-            ) {
-                if (foreignRemaining > ruRemaining) {
-                    foreignRemaining -= 1
-                } else if (ruRemaining > 0) {
-                    ruRemaining -= 1
-                }
+            // Держим квоту 50/50 по объёму выборки в естественном порядке;
+            // если с одной стороны после строгого отсева кандидатов меньше половины — не режем пачку до 4 треков,
+            // а добираем остаток слотов доступными кандидатами второй стороны до полного объёма пачки.
+            val desiredTotal =
+                (targetTotalCount ?: (initialRuCount + initialForeignCount + availRu + availForeign))
+                    .coerceAtMost(initialRuCount + initialForeignCount + availRu + availForeign)
+            val targetRuTotal = desiredTotal / 2
+            val targetForeignTotal = desiredTotal - targetRuTotal
+            var ruRemaining = (targetRuTotal - initialRuCount).coerceIn(0, availRu)
+            var foreignRemaining = (targetForeignTotal - initialForeignCount).coerceIn(0, availForeign)
+            val plannedTotal = initialRuCount + initialForeignCount + ruRemaining + foreignRemaining
+            var deficit = (desiredTotal - plannedTotal).coerceAtLeast(0)
+            if (deficit > 0 && availRu > ruRemaining) {
+                val extraRu = minOf(availRu - ruRemaining, deficit)
+                ruRemaining += extraRu
+                deficit -= extraRu
+            }
+            if (deficit > 0 && availForeign > foreignRemaining) {
+                val extraForeign = minOf(availForeign - foreignRemaining, deficit)
+                foreignRemaining += extraForeign
             }
 
             var ruFreshTurn = true
