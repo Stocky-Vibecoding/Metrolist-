@@ -2574,13 +2574,13 @@ class AiWaveEngine(
 
     companion object {
         private const val TAG = "AiWaveEngine"
-        const val DEFAULT_WAVE_BATCH_SIZE = 14
-        private const val MIN_WAVE_BATCH_SIZE = 12
-        private const val MAX_WAVE_BATCH_SIZE = 18
+        const val DEFAULT_WAVE_BATCH_SIZE = 18
+        private const val MIN_WAVE_BATCH_SIZE = 14
+        private const val MAX_WAVE_BATCH_SIZE = 22
         private const val RESOLVE_CONCURRENCY = 8
         private const val EARLY_BATCH_TRIGGER_MIN = 4
-        private const val EARLY_BATCH_CANDIDATES = 6
-        private const val EARLY_STARTER_COUNT = 2
+        private const val EARLY_BATCH_CANDIDATES = 8
+        private const val EARLY_STARTER_COUNT = 4
         private const val FRESH_MAX_AGE_DAYS = 366 // до 1 года (фильтр «Свежее»)
         private const val ANY_FRESH_QUOTA_MAX_AGE_DAYS = 731 // до 2 лет (квота 25/25 в «Любой»)
         private const val MODERN_MAX_AGE_DAYS = 1_826 // до 5 лет (фильтр «Современное»)
