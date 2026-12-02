@@ -46,10 +46,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -67,7 +69,7 @@ internal class AndroidQueueCoordinator(
     companion object {
         private const val TAG = "MusicService"
         private const val MAX_RADIO_CONTINUATION_PAGES = 10
-        private const val WAVE_REFILL_REMAINING_THRESHOLD = 6
+        private const val WAVE_REFILL_REMAINING_THRESHOLD = 10
     }
 
     private data class SavedWaveSession(
@@ -111,6 +113,8 @@ internal class AndroidQueueCoordinator(
         private set
     private var autoLoadMoreJob: Job? = null
     private var autoPivotJob: Job? = null
+    private var pendingWaveSkipJob: Job? = null
+    private val waveRefillNudge = MutableStateFlow(0L)
     private val _playlistPage = MutableStateFlow<PlaylistPage?>(null)
     val playlistPageState = _playlistPage.asStateFlow()
     var playlistPage: PlaylistPage?
@@ -281,6 +285,8 @@ internal class AndroidQueueCoordinator(
         autoLoadMoreJob = null
         autoPivotJob?.cancel()
         autoPivotJob = null
+        pendingWaveSkipJob?.cancel()
+        pendingWaveSkipJob = null
         lastAutoLoadedSongId = null
         transitions.cancelAndroidCrossfade()
         transitions.cancelNextTrackPreload()
@@ -464,16 +470,53 @@ internal class AndroidQueueCoordinator(
     }
 
     fun extendPlaylistBeforeSkip(resumePlayback: Boolean? = null): Boolean {
-        if (playlistPage?.hasMore != true || player.currentMediaItemIndex.value < player.songQueue.value.lastIndex) return false
-        val sessionId = queueSessionId
-        schedulePlaylistPage()
-        scope.launch {
-            playlistPageJob?.join()
-            if (sessionId == queueSessionId && player.currentMediaItemIndex.value < player.songQueue.value.lastIndex) {
-                player.skipToNext(resumePlayback ?: player.wantsPlayback)
+        if (player.currentMediaItemIndex.value < player.songQueue.value.lastIndex) return false
+        if (playlistPage?.hasMore == true) {
+            val sessionId = queueSessionId
+            schedulePlaylistPage()
+            scope.launch {
+                playlistPageJob?.join()
+                if (sessionId == queueSessionId && player.currentMediaItemIndex.value < player.songQueue.value.lastIndex) {
+                    player.skipToNext(resumePlayback ?: player.wantsPlayback)
+                }
             }
+            return true
         }
-        return true
+        if (isMyWaveQueue() && repeatMode.value == Player.REPEAT_MODE_OFF && AiWaveEngine.sharedInstance != null) {
+            val sessionId = queueSessionId
+            val currentIdx = player.currentMediaItemIndex.value
+            val currentSongId = player.currentSong.value?.id
+            if (autoLoadMoreJob?.isActive != true && AiWaveEngine.sharedInstance?.isWaveRequestInFlight != true) {
+                scheduleAutoLoadMore(
+                    AutoLoadMoreTrigger(
+                        sessionId = sessionId,
+                        currentIndex = currentIdx,
+                        queueSize = player.songQueue.value.size,
+                        currentSongId = currentSongId,
+                        shouldLoadMore = true,
+                    ),
+                )
+            }
+            pendingWaveSkipJob?.cancel()
+            pendingWaveSkipJob =
+                scope.launch {
+                    val waitForMore =
+                        withTimeoutOrNull(12_000L) {
+                            player.songQueue.first { q ->
+                                sessionId != queueSessionId || q.lastIndex > currentIdx
+                            }
+                        }
+                    if (waitForMore != null &&
+                        sessionId == queueSessionId &&
+                        player.currentMediaItemIndex.value == currentIdx &&
+                        player.currentMediaItemIndex.value < player.songQueue.value.lastIndex
+                    ) {
+                        player.skipToNext(resumePlayback ?: player.wantsPlayback)
+                    }
+                }
+            return true
+        }
+        return false
     }
 
     private fun appendPlaylistSongs(songs: List<SongItem>) {
@@ -851,6 +894,7 @@ internal class AndroidQueueCoordinator(
         queuedSongIds.clear()
         queuedSongIds.addAll(player.songQueue.value.map(SongItem::id))
         onSave()
+        waveRefillNudge.value += 1L
     }
 
     fun observeAutoLoadMore() {
@@ -884,7 +928,8 @@ internal class AndroidQueueCoordinator(
                 player.currentMediaItemIndex,
                 player.songQueue,
                 repeatMode,
-            ) { currentIndex, queue, repeatMode ->
+                waveRefillNudge,
+            ) { currentIndex, queue, repeatMode, _ ->
                 val remaining = (queue.size - 1 - currentIndex).coerceAtLeast(0)
                 val waveEngine = AiWaveEngine.sharedInstance
                 val waveBusy = waveEngine != null && (waveEngine.isWaveRequestInFlight || waveEngine.isGeneratingWave.value || waveEngine.isEarlyBatchPending)
@@ -967,6 +1012,28 @@ internal class AndroidQueueCoordinator(
 
         val currentQueue = player.songQueue.value
         val existingIds = currentQueue.mapTo(HashSet(), SongItem::id)
+        val addedInBatchIds = HashSet<String>(existingIds)
+        var addedAnyEarly = false
+
+        fun appendFreshSongs(candidates: List<SongItem>): Boolean {
+            if (sessionId != queueSessionId || repeatMode.value != Player.REPEAT_MODE_OFF) return false
+            val liveQueueIds = player.songQueue.value.mapTo(HashSet(), SongItem::id)
+            val fresh =
+                BlockedContent
+                    .filterPlayableSongs(candidates)
+                    .filter { it.id !in liveQueueIds && addedInBatchIds.add(it.id) }
+            if (fresh.isEmpty()) return false
+            if (promoteWaveTitle && seedSong != null && !isMyWaveQueue()) {
+                queueTitleState.value = "Моя волна • ${seedSong.title}"
+                queueChipsState.value = emptyList()
+            }
+            player.addToQueue(fresh)
+            queuedSongIds.clear()
+            queuedSongIds.addAll(player.songQueue.value.map(SongItem::id))
+            isFiniteQueue = false
+            onSave()
+            return true
+        }
 
         val result =
             withQueueLoading {
@@ -976,26 +1043,20 @@ internal class AndroidQueueCoordinator(
                     backgroundLabel = true,
                     pivotVibe = false,
                     excludeIds = existingIds,
+                    onEarlyBatchReady = { early ->
+                        scope.launch {
+                            if (appendFreshSongs(early)) {
+                                addedAnyEarly = true
+                            }
+                        }
+                    },
                 )
             }
         if (sessionId != queueSessionId || repeatMode.value != Player.REPEAT_MODE_OFF) return false
 
-        val fresh =
-            BlockedContent
-                .filterPlayableSongs(result.getOrNull().orEmpty())
-                .filter { it.id !in existingIds }
-        if (fresh.isEmpty()) return false
-
-        if (promoteWaveTitle && seedSong != null && !isMyWaveQueue()) {
-            queueTitleState.value = "Моя волна • ${seedSong.title}"
-            queueChipsState.value = emptyList()
-        }
-        player.addToQueue(fresh)
-        queuedSongIds.clear()
-        queuedSongIds.addAll(player.songQueue.value.map(SongItem::id))
-        isFiniteQueue = false
-        onSave()
-        return true
+        val addedFinal = appendFreshSongs(result.getOrNull().orEmpty())
+        waveRefillNudge.value += 1L
+        return addedFinal || addedAnyEarly
     }
 
     private suspend fun performAutoLoadMore(

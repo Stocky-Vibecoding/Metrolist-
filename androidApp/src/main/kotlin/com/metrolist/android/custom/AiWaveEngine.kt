@@ -94,9 +94,10 @@ class AiWaveEngine(
     var isEarlyBatchPending: Boolean = false
         private set
 
-    @Volatile
-    var isWaveRequestInFlight: Boolean = false
-        private set
+    private val _isWaveRequestInFlight = MutableStateFlow(false)
+    val isWaveRequestInFlightFlow: StateFlow<Boolean> = _isWaveRequestInFlight.asStateFlow()
+    val isWaveRequestInFlight: Boolean
+        get() = _isWaveRequestInFlight.value
 
     private val _isGeneratingWave = MutableStateFlow(false)
     val isGeneratingWave: StateFlow<Boolean> = _isGeneratingWave.asStateFlow()
@@ -488,7 +489,7 @@ class AiWaveEngine(
         waveMutex.withLock {
             var keepErrorStatus = false
             val showUiProgress = !backgroundLabel || pivotVibe
-            isWaveRequestInFlight = true
+            _isWaveRequestInFlight.value = true
             if (showUiProgress) {
                 _isGeneratingWave.value = true
                 _statusText.value =
@@ -519,10 +520,10 @@ class AiWaveEngine(
                 // Берём запас на строгий отсев старья, дизлайков и кулдауна (чётный при 50/50)
                 val rawRequestCount =
                     when (effectiveEra) {
-                        WaveEra.FRESH -> (targetCount + 10).coerceAtMost(26)
-                        WaveEra.MODERN -> (targetCount + 8).coerceAtMost(24)
-                        WaveEra.ANY -> (targetCount + 8).coerceAtMost(24)
-                        else -> (targetCount + 6).coerceAtMost(22)
+                        WaveEra.FRESH -> (targetCount + 10).coerceAtMost(30)
+                        WaveEra.MODERN -> (targetCount + 8).coerceAtMost(28)
+                        WaveEra.ANY -> (targetCount + 8).coerceAtMost(28)
+                        else -> (targetCount + 6).coerceAtMost(26)
                     }
                 val requestCount =
                     if (balanceLanguages && rawRequestCount % 2 != 0) rawRequestCount + 1 else rawRequestCount
@@ -639,7 +640,10 @@ class AiWaveEngine(
                                 if (earlyPicked.size >= 2) {
                                     earlyEmittedSongs = earlyPicked
                                     isEarlyBatchPending = true
-                                    _statusText.value = null
+                                    if (showUiProgress) {
+                                        _statusText.value = null
+                                        _isGeneratingWave.value = false
+                                    }
                                     onEarlyBatchReady(earlyPicked)
                                 }
 
@@ -812,7 +816,7 @@ class AiWaveEngine(
                     _statusText.value = null
                 }
                 isEarlyBatchPending = false
-                isWaveRequestInFlight = false
+                _isWaveRequestInFlight.value = false
                 if (showUiProgress) {
                     _isGeneratingWave.value = false
                 }
@@ -1436,11 +1440,11 @@ class AiWaveEngine(
         targetTotalCount: Int? = null,
     ): List<SongItem> {
         val langFiltered =
-            candidates
-                .filter { cand ->
-                    val art = cand.song.artists.joinToString(", ") { it.name }.trim()
-                    WaveQualityValidator.matchesLanguageFilter(art, cand.song.title, cfg.waveLanguage)
-                }.ifEmpty { candidates }
+            candidates.filter { cand ->
+                val art = cand.song.artists.joinToString(", ") { it.name }.trim()
+                WaveQualityValidator.matchesLanguageFilter(art, cand.song.title, cfg.waveLanguage)
+            }
+        if (langFiltered.isEmpty()) return emptyList()
 
         val eraFiltered = filterByEraFreshness(langFiltered, strictEra)
         if (eraFiltered.isEmpty()) return emptyList()
@@ -1643,7 +1647,10 @@ class AiWaveEngine(
             }
         }
 
-        val minKeep = if (balanceBothLanguages && hasBothSides) minOf(usable.size, 6) else minOf(usable.size, 8)
+        val desiredKeep =
+            (targetTotalCount?.minus(initialRuCount + initialForeignCount) ?: DEFAULT_WAVE_BATCH_SIZE)
+                .coerceAtLeast(10)
+        val minKeep = minOf(usable.size, desiredKeep)
         val leftovers = (freshRu + freshForeign + otherRu + otherForeign).toMutableList()
         while (result.size < minKeep && leftovers.isNotEmpty()) {
             val nonConsecIdx = leftovers.indexOfFirst { it.song.primaryArtistKey() != lastArtistKey() }
@@ -2568,13 +2575,13 @@ class AiWaveEngine(
 
     companion object {
         private const val TAG = "AiWaveEngine"
-        const val DEFAULT_WAVE_BATCH_SIZE = 14
+        const val DEFAULT_WAVE_BATCH_SIZE = 18
         private const val MIN_WAVE_BATCH_SIZE = 12
-        private const val MAX_WAVE_BATCH_SIZE = 18
+        private const val MAX_WAVE_BATCH_SIZE = 22
         private const val RESOLVE_CONCURRENCY = 8
         private const val EARLY_BATCH_TRIGGER_MIN = 4
-        private const val EARLY_BATCH_CANDIDATES = 6
-        private const val EARLY_STARTER_COUNT = 2
+        private const val EARLY_BATCH_CANDIDATES = 8
+        private const val EARLY_STARTER_COUNT = 4
         private const val FRESH_MAX_AGE_DAYS = 366 // до 1 года (фильтр «Свежее»)
         private const val ANY_FRESH_QUOTA_MAX_AGE_DAYS = 731 // до 2 лет (квота 25/25 в «Любой»)
         private const val MODERN_MAX_AGE_DAYS = 1_826 // до 5 лет (фильтр «Современное»)
