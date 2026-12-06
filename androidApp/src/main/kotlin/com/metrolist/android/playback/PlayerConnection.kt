@@ -10,6 +10,7 @@ import android.widget.Toast
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.media3.common.Player
 import com.metrolist.android.custom.AiWaveEngine
+import com.metrolist.android.custom.CustomConfigStore
 import com.metrolist.android.custom.CustomMediaCacheManager
 import com.metrolist.android.custom.HybridStreamResolver
 import com.metrolist.android.custom.ResolverDiagnostics
@@ -552,15 +553,25 @@ class PlayerConnection(
         if (deferUntilConnected { replaceUpcomingWaveQueue(songs, promoteWaveTitle = promoteWaveTitle) }) return
         val player = musicService?.player ?: return
         val snapshot = player.queueSnapshot()
-        val playedOrCurrentIds =
+        val playedOrCurrentSongs =
             if (snapshot.currentIndex in snapshot.displayedItems.indices) {
-                snapshot.displayedItems
-                    .take(snapshot.currentIndex + 1)
-                    .mapTo(HashSet()) { it.id }
+                snapshot.displayedItems.take(snapshot.currentIndex + 1)
             } else {
-                setOfNotNull(_currentSong.value?.id)
+                listOfNotNull(_currentSong.value)
             }
-        val upcoming = songs.filterNot { it.id in playedOrCurrentIds }
+        val playedOrCurrentIds = playedOrCurrentSongs.mapTo(HashSet()) { it.id }
+        val playedOrCurrentKeys =
+            playedOrCurrentSongs.mapNotNullTo(HashSet()) { s ->
+                val art = s.artists.joinToString(", ") { it.name }.trim()
+                CustomConfigStore.buildCanonicalTrackKey(art, s.title).takeIf(String::isNotBlank)
+            }
+        val seenKeys = HashSet<String>(playedOrCurrentKeys)
+        val upcoming =
+            songs.filter { s ->
+                val art = s.artists.joinToString(", ") { it.name }.trim()
+                val k = CustomConfigStore.buildCanonicalTrackKey(art, s.title)
+                s.id !in playedOrCurrentIds && (k.isBlank() || seenKeys.add(k))
+            }
         if (upcoming.isEmpty()) return
         if (_currentSong.value == null) {
             playQueue(

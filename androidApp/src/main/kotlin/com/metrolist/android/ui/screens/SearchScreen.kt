@@ -651,10 +651,11 @@ fun SearchScreen(
                             SearchAiPlaylistCard(
                                 query = trimmedQuery,
                                 aiWaveEngine = aiWaveEngine,
-                                onPlaySongs = { songs, title ->
+                                onPlaySongs = { songs, startIndex, title ->
                                     dismissKeyboardAndFocus()
                                     playerConnection?.playQueue(
                                         songs = songs,
+                                        startIndex = startIndex,
                                         queueTitle = title,
                                         finite = true,
                                         forceStartPlaying = true,

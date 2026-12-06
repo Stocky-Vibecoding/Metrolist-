@@ -8,12 +8,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
 object CustomMascotAssets {
     @Volatile
@@ -233,6 +235,7 @@ class CustomConfigStore(
     private val stateLock = Any()
     private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val persistChannel = Channel<CustomAppConfig>(Channel.CONFLATED)
+    private val recentPlayedDisplayLabels = ConcurrentHashMap<String, String>()
 
     private val _config = MutableStateFlow(loadInitial())
     val config: StateFlow<CustomAppConfig> = _config.asStateFlow()
@@ -260,9 +263,15 @@ class CustomConfigStore(
         applyRuntimeIntegrations(_config.value)
 
         persistScope.launch {
-            for (snapshot in persistChannel) {
+            for (initial in persistChannel) {
+                delay(PERSIST_DEBOUNCE_MS)
+                var latest = initial
+                while (true) {
+                    val newer = persistChannel.tryReceive().getOrNull() ?: break
+                    latest = newer
+                }
                 runCatching {
-                    prefs.edit().putString(KEY_CONFIG_JSON, toJson(snapshot).toString()).apply()
+                    prefs.edit().putString(KEY_CONFIG_JSON, toJson(latest).toString()).apply()
                 }
             }
         }
@@ -272,12 +281,22 @@ class CustomConfigStore(
         val updated: CustomAppConfig
         val yandexTokenChanged: Boolean
         val vkTokenChanged: Boolean
+        val localProfileChanged: Boolean
+        val learnedCensorshipChanged: Boolean
+        val lastFmChanged: Boolean
         synchronized(stateLock) {
             val previous = _config.value
             updated = transform(previous)
             if (updated == previous) return
             yandexTokenChanged = previous.yandexToken != updated.yandexToken
             vkTokenChanged = previous.vkToken != updated.vkToken
+            localProfileChanged =
+                previous.localAccountName != updated.localAccountName ||
+                    previous.useLocalAccountOnly != updated.useLocalAccountOnly
+            learnedCensorshipChanged = previous.learnedCensoredArtists != updated.learnedCensoredArtists
+            lastFmChanged =
+                previous.lastFmApiKey != updated.lastFmApiKey ||
+                    previous.lastFmSecret != updated.lastFmSecret
             _config.value = updated
         }
         publishSideEffects(
@@ -285,6 +304,9 @@ class CustomConfigStore(
             yandexTokenChanged = yandexTokenChanged,
             vkTokenChanged = vkTokenChanged,
             triggerTasteScan = true,
+            localProfileChanged = localProfileChanged,
+            learnedCensorshipChanged = learnedCensorshipChanged,
+            lastFmChanged = lastFmChanged,
         )
     }
 
@@ -432,17 +454,64 @@ class CustomConfigStore(
         }
     }
 
+    private fun rememberPlayedLabel(
+        canonicalKey: String,
+        artist: String,
+        title: String,
+    ) {
+        if (canonicalKey.isBlank()) return
+        val label = if (artist.isNotBlank()) "$artist — $title" else title
+        if (label.isNotBlank()) {
+            if (recentPlayedDisplayLabels.size > MAX_PLAYED_HISTORY) {
+                recentPlayedDisplayLabels.clear()
+            }
+            recentPlayedDisplayLabels[canonicalKey] = label
+        }
+    }
+
+    /**
+     * Записывает трек в постоянный 12-часовой антиповтор без изменения статистики plays/completes
+     * (вызывается после >=4с прослушивания или при скипе, чтобы треки не повторялись даже после перезапуска).
+     */
+    fun markTrackHeard(
+        artist: String,
+        title: String,
+    ) {
+        val canonicalKey = buildCanonicalTrackKey(artist, title)
+        if (canonicalKey.isBlank()) return
+        val now = System.currentTimeMillis()
+        rememberPlayedLabel(canonicalKey, artist.trim(), title.trim())
+        update { cfg ->
+            val prevTs = cfg.playedTrackTimestamps[canonicalKey]
+            if (prevTs != null && (now - prevTs) < 60_000L) {
+                return@update cfg
+            }
+            val nextPlayed = cfg.playedTrackTimestamps.toMutableMap()
+            nextPlayed[canonicalKey] = now
+            val cutoff = now - MAX_PLAYED_HISTORY_AGE_MS
+            val cleanedPlayed =
+                nextPlayed.entries
+                    .asSequence()
+                    .filter { it.value >= cutoff }
+                    .sortedByDescending { it.value }
+                    .take(MAX_PLAYED_HISTORY)
+                    .associate { it.key to it.value }
+            cfg.copy(playedTrackTimestamps = cleanedPlayed)
+        }
+    }
+
     fun recordTrackPlayed(
         artist: String,
         title: String,
         completed: Boolean,
     ) {
-        val tKey = buildTrackKey(artist, title)
+        val canonicalKey = buildCanonicalTrackKey(artist, title)
         val now = System.currentTimeMillis()
+        rememberPlayedLabel(canonicalKey, artist.trim(), title.trim())
         update { cfg ->
             val nextPlayed = cfg.playedTrackTimestamps.toMutableMap()
-            if (tKey.isNotBlank()) {
-                nextPlayed[tKey] = now
+            if (canonicalKey.isNotBlank()) {
+                nextPlayed[canonicalKey] = now
             }
             val cutoff = now - MAX_PLAYED_HISTORY_AGE_MS
             val cleanedPlayed =
@@ -506,10 +575,46 @@ class CustomConfigStore(
         title: String,
         cooldownMs: Long = DEFAULT_REPEAT_COOLDOWN_MS,
     ): Boolean {
-        val tKey = buildTrackKey(artist, title)
-        if (tKey.isBlank()) return false
-        val playedAt = _config.value.playedTrackTimestamps[tKey] ?: return false
-        return (System.currentTimeMillis() - playedAt) < cooldownMs
+        val timestamps = _config.value.playedTrackTimestamps
+        if (timestamps.isEmpty()) return false
+        val now = System.currentTimeMillis()
+        val canonicalKey = buildCanonicalTrackKey(artist, title)
+        if (canonicalKey.isNotBlank()) {
+            val playedAt = timestamps[canonicalKey]
+            if (playedAt != null && (now - playedAt) < cooldownMs) return true
+        }
+        val legacyKey = buildTrackKey(artist, title)
+        if (legacyKey.isNotBlank() && legacyKey != canonicalKey) {
+            val playedAt = timestamps[legacyKey]
+            if (playedAt != null && (now - playedAt) < cooldownMs) return true
+        }
+        return false
+    }
+
+    /** Возвращает список недавно проигранных треков в пределах кулдауна для передачи в промпт Gemini. */
+    fun getRecentPlayedTrackHints(
+        limit: Int = 30,
+        cooldownMs: Long = DEFAULT_REPEAT_COOLDOWN_MS,
+    ): List<String> {
+        val now = System.currentTimeMillis()
+        return _config.value.playedTrackTimestamps.entries
+            .asSequence()
+            .filter { (now - it.value) < cooldownMs }
+            .sortedByDescending { it.value }
+            .mapNotNull { (key, _) ->
+                recentPlayedDisplayLabels[key]
+                    ?: key.split("::", limit = 2).let { parts ->
+                        val a = parts.getOrNull(0).orEmpty().trim()
+                        val t = parts.getOrNull(1).orEmpty().trim()
+                        when {
+                            a.isNotBlank() && t.isNotBlank() -> "$a — $t"
+                            t.isNotBlank() -> t
+                            else -> null
+                        }
+                    }
+            }.distinct()
+            .take(limit)
+            .toList()
     }
 
     fun getLocalTopArtists(limit: Int = 25): List<String> {
@@ -749,6 +854,9 @@ class CustomConfigStore(
                 yandexTokenChanged = yandexTokenChanged,
                 vkTokenChanged = vkTokenChanged,
                 triggerTasteScan = parsed.externalTasteProfile.isEmpty(),
+                localProfileChanged = true,
+                learnedCensorshipChanged = true,
+                lastFmChanged = true,
             )
             parsed
         }
@@ -780,10 +888,17 @@ class CustomConfigStore(
         yandexTokenChanged: Boolean,
         vkTokenChanged: Boolean,
         triggerTasteScan: Boolean,
+        localProfileChanged: Boolean = true,
+        learnedCensorshipChanged: Boolean = true,
+        lastFmChanged: Boolean = true,
     ) {
         persistChannel.trySend(updated)
-        syncLocalProfileBridge(updated)
-        syncLearnedCensorship(updated)
+        if (localProfileChanged) {
+            syncLocalProfileBridge(updated)
+        }
+        if (learnedCensorshipChanged) {
+            syncLearnedCensorship(updated)
+        }
         if (yandexTokenChanged) {
             _yandexPlusStatus.value =
                 if (updated.yandexToken.isBlank()) YandexPlusStatus.NO_TOKEN else YandexPlusStatus.UNKNOWN
@@ -794,7 +909,9 @@ class CustomConfigStore(
                 CustomCatalogProvider.triggerBackgroundTasteScan(this, force = true)
             }
         }
-        applyRuntimeIntegrations(updated)
+        if (lastFmChanged) {
+            applyRuntimeIntegrations(updated)
+        }
     }
 
     private fun loadInitial(): CustomAppConfig {
@@ -1123,10 +1240,11 @@ class CustomConfigStore(
         private const val MAX_LIKED_BACKUP = 5_000
         private const val MAX_EXTERNAL_TASTE = 1_500
         private const val MAX_LOCAL_ARTISTS = 400
-        private const val MAX_PLAYED_HISTORY = 300
+        private const val MAX_PLAYED_HISTORY = 600
         private const val MAX_BLACKLISTED_VK = 600
+        private const val PERSIST_DEBOUNCE_MS = 400L
         private const val MAX_PLAYED_HISTORY_AGE_MS = 72L * 60 * 60 * 1_000L
-        const val DEFAULT_REPEAT_COOLDOWN_MS = 16L * 60 * 60 * 1_000L
+        const val DEFAULT_REPEAT_COOLDOWN_MS = 12L * 60 * 60 * 1_000L
 
         private val ARTIST_SPLIT_REGEX =
             Regex("""\s*(?:,|&|×|\bfeat\.?|\bft\.?|\bfeaturing)\s*""", RegexOption.IGNORE_CASE)
@@ -1143,6 +1261,17 @@ class CustomConfigStore(
             title: String,
         ): String {
             val a = TrackMatcher.normalize(artist)
+            val t = TrackMatcher.normalize(title)
+            if (t.isBlank()) return ""
+            return "$a::$t"
+        }
+
+        /** Канонический ключ трека по основному артисту и очищенному названию — для надёжного антиповтора между VK/Яндекс/YTM. */
+        fun buildCanonicalTrackKey(
+            artist: String,
+            title: String,
+        ): String {
+            val a = buildArtistKey(artist).ifBlank { TrackMatcher.normalize(artist) }
             val t = TrackMatcher.normalize(title)
             if (t.isBlank()) return ""
             return "$a::$t"

@@ -1002,7 +1002,7 @@ fun WaveHomeScreen(
     val playbackResource by playerConnection?.currentPlaybackResource?.collectAsState(initial = null) ?: remember { mutableStateOf(null) }
     val queueTitle by playerConnection?.queueTitle?.collectAsState(initial = null) ?: remember { mutableStateOf(null) }
 
-    val isPlayingWave = queueTitle == "Моя волна" || queueTitle?.startsWith("Моя волна •") == true
+    val isPlayingWave = queueTitle == "Моя волна"
     val isOutsideWave = currentSong != null && !isPlayingWave
 
     val likedIds by SongLikeState.likedSongIdsForDisplay.collectAsState(initial = SongLikeState.likedSongIds)
@@ -1174,6 +1174,26 @@ fun WaveHomeScreen(
             } else {
                 excludeCurrent + instantSeed.mapTo(HashSet()) { it.id }
             }
+        val effectiveExcludeKeys =
+            buildSet {
+                currentSong?.let { s ->
+                    val art = s.artists.joinToString(", ") { it.name }.trim()
+                    CustomConfigStore.buildCanonicalTrackKey(art, s.title).takeIf(String::isNotBlank)?.let(::add)
+                }
+                if (!keepCurrentPlaying) {
+                    instantSeed.forEach { s ->
+                        val art = s.artists.joinToString(", ") { it.name }.trim()
+                        CustomConfigStore.buildCanonicalTrackKey(art, s.title).takeIf(String::isNotBlank)?.let(::add)
+                    }
+                }
+            }
+        val currentQueueLabels =
+            listOfNotNull(
+                currentSong?.let { s ->
+                    val art = s.artists.joinToString(", ") { it.name }.trim()
+                    if (art.isNotBlank()) "$art — ${s.title}" else s.title
+                },
+            )
 
         fun canApplyWaveToPlayer(): Boolean {
             val activeTitle = conn.queueTitle.value
@@ -1191,6 +1211,8 @@ fun WaveHomeScreen(
                     .generateWaveSongs(
                         backgroundLabel = hasInstantSeed || keepCurrentPlaying,
                         excludeIds = effectiveExclude,
+                        excludeTrackKeys = effectiveExcludeKeys,
+                        recentQueueLabels = currentQueueLabels,
                         onEarlyBatchReady = { early ->
                             if (keepCurrentPlaying) {
                                 if (canApplyWaveToPlayer()) {
@@ -1299,12 +1321,28 @@ fun WaveHomeScreen(
         waveGenJob =
             scope.launch {
                 var earlyStarted = keepCurrentPlaying
+                val pivotExcludeKeys =
+                    setOfNotNull(
+                        currentSong?.let { s ->
+                            val art = s.artists.joinToString(", ") { it.name }.trim()
+                            CustomConfigStore.buildCanonicalTrackKey(art, s.title).takeIf(String::isNotBlank)
+                        },
+                    )
+                val pivotLabels =
+                    listOfNotNull(
+                        currentSong?.let { s ->
+                            val art = s.artists.joinToString(", ") { it.name }.trim()
+                            if (art.isNotBlank()) "$art — ${s.title}" else s.title
+                        },
+                    )
                 aiWaveEngine
                     .generateWaveSongs(
                         backgroundLabel = false,
                         pivotVibe = true,
                         isManualPivot = true,
                         excludeIds = excludeCurrent,
+                        excludeTrackKeys = pivotExcludeKeys,
+                        recentQueueLabels = pivotLabels,
                         onEarlyBatchReady = { early ->
                             if (keepCurrentPlaying) {
                                 if (canApplyWaveToPlayer()) {
@@ -1409,15 +1447,35 @@ fun WaveHomeScreen(
             }
         }
 
-        // Стартуем мгновенно (офлайн-устойчивый запас), но хвост сразу тихо заменяем свежей ИИ-волной
-        val quickStarter = starter.songs.take(12)
+        // Стартуем мгновенно (с приоритетом треков вне 12ч антиповтора), а хвост сразу тихо заменяем свежей ИИ-волной
+        val unplayedStarter =
+            starter.songs.filterNot { song ->
+                val artist = song.artists.joinToString(", ") { it.name }.trim()
+                configStore.isTrackInRecentCooldown(artist, song.title)
+            }
+        val quickStarter = unplayedStarter.ifEmpty { starter.songs }.take(12)
         conn.playQueue(
             songs = quickStarter,
             queueTitle = "Моя волна",
             finite = false,
             forceStartPlaying = true,
         )
-        val excludeForFresh = excludeCurrent + setOfNotNull(quickStarter.firstOrNull()?.id)
+        val firstStarter = quickStarter.firstOrNull()
+        val excludeForFresh = excludeCurrent + setOfNotNull(firstStarter?.id)
+        val excludeKeysForFresh =
+            setOfNotNull(
+                firstStarter?.let { s ->
+                    val art = s.artists.joinToString(", ") { it.name }.trim()
+                    CustomConfigStore.buildCanonicalTrackKey(art, s.title).takeIf(String::isNotBlank)
+                },
+            )
+        val freshLabels =
+            listOfNotNull(
+                firstStarter?.let { s ->
+                    val art = s.artists.joinToString(", ") { it.name }.trim()
+                    if (art.isNotBlank()) "$art — ${s.title}" else s.title
+                },
+            )
         waveGenJob?.cancel()
         waveGenJob =
             scope.launch {
@@ -1425,6 +1483,8 @@ fun WaveHomeScreen(
                     .generateWaveSongs(
                         backgroundLabel = true,
                         excludeIds = excludeForFresh,
+                        excludeTrackKeys = excludeKeysForFresh,
+                        recentQueueLabels = freshLabels,
                         onEarlyBatchReady = { early ->
                             if (conn.queueTitle.value == "Моя волна") {
                                 conn.replaceUpcomingWaveQueue(early)
@@ -4241,7 +4301,7 @@ fun CustomEngineSettingsContent(
 fun SearchAiPlaylistCard(
     query: String,
     aiWaveEngine: AiWaveEngine,
-    onPlaySongs: (List<SongItem>, String) -> Unit,
+    onPlaySongs: (List<SongItem>, Int, String) -> Unit,
     onEnqueueSongs: (List<SongItem>) -> Unit,
     onSaveToLibrary: ((String, List<SongItem>) -> Unit)? = null,
     modifier: Modifier = Modifier,
@@ -4332,7 +4392,7 @@ fun SearchAiPlaylistCard(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Button(
-                            onClick = { onPlaySongs(songs, result!!.query) },
+                            onClick = { onPlaySongs(songs, 0, result!!.query) },
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                         ) {
                             Icon(MetrolistIcons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -4372,7 +4432,7 @@ fun SearchAiPlaylistCard(
                                     Modifier
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(10.dp))
-                                        .clickable { onPlaySongs(songs.drop(index), result!!.query) }
+                                        .clickable { onPlaySongs(songs, index, result!!.query) }
                                         .padding(vertical = 4.dp, horizontal = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {

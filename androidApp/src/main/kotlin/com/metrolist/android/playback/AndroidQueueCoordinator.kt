@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.media3.common.Player
 import com.metrolist.android.R
 import com.metrolist.android.custom.AiWaveEngine
+import com.metrolist.android.custom.CustomConfigStore
 import com.metrolist.android.custom.CustomMediaCacheManager
 import com.metrolist.android.deviceconnect.AndroidDeviceConnect
 import com.metrolist.android.listentogether.AndroidListenTogetherManager
@@ -139,6 +140,19 @@ internal class AndroidQueueCoordinator(
 
     fun isMyWaveQueue(title: String? = queueTitleState.value): Boolean =
         title?.startsWith("Моя волна", ignoreCase = true) == true
+
+    private fun isExactMainWaveQueue(title: String? = queueTitleState.value): Boolean =
+        title.equals("Моя волна", ignoreCase = true)
+
+    private fun SongItem.canonicalWaveKey(): String {
+        val artist = artists.joinToString(", ") { it.name }.trim()
+        return CustomConfigStore.buildCanonicalTrackKey(artist, title)
+    }
+
+    private fun SongItem.wavePromptLabel(): String {
+        val artist = artists.joinToString(", ") { it.name }.trim()
+        return if (artist.isNotBlank()) "$artist — $title" else title
+    }
 
     fun saveShuffleMode() {
         val queue = player.queueSnapshots.value
@@ -330,11 +344,11 @@ internal class AndroidQueueCoordinator(
     }
 
     private fun captureWaveSessionBeforeSwitch(newQueueTitle: String?) {
-        if (isMyWaveQueue(newQueueTitle)) {
+        if (isExactMainWaveQueue(newQueueTitle)) {
             savedWaveSession = null
             return
         }
-        if (!isMyWaveQueue()) return
+        if (!isExactMainWaveQueue()) return
         val snap = player.queueSnapshots.value
         val items = snap.displayedItems
         val idx = snap.currentIndex
@@ -663,7 +677,10 @@ internal class AndroidQueueCoordinator(
         autoPivotJob =
             scope.launch {
                 try {
-                    val existingIds = player.songQueue.value.mapTo(HashSet(), SongItem::id)
+                    val queueSnapshot = player.songQueue.value
+                    val existingIds = queueSnapshot.mapTo(HashSet(), SongItem::id)
+                    val existingKeys = queueSnapshot.mapNotNullTo(HashSet()) { it.canonicalWaveKey().takeIf(String::isNotBlank) }
+                    val recentLabels = queueSnapshot.takeLast(14).map { it.wavePromptLabel() }
                     val result =
                         engine.generateWaveSongs(
                             seedSong = null,
@@ -671,10 +688,17 @@ internal class AndroidQueueCoordinator(
                             backgroundLabel = true,
                             pivotVibe = true,
                             excludeIds = existingIds,
+                            excludeTrackKeys = existingKeys,
+                            recentQueueLabels = recentLabels,
                         )
                     val pivoted = result.getOrNull().orEmpty()
                     if (pivoted.isEmpty() || sessionId != queueSessionId || !isMyWaveQueue()) return@launch
-                    val filtered = BlockedContent.filterPlayableSongs(pivoted).filter { it.id !in existingIds }
+                    val seenKeys = HashSet<String>(existingKeys)
+                    val filtered =
+                        BlockedContent.filterPlayableSongs(pivoted).filter { song ->
+                            val k = song.canonicalWaveKey()
+                            song.id !in existingIds && (k.isBlank() || seenKeys.add(k))
+                        }
                     if (filtered.isEmpty()) return@launch
 
                     transitions.cancelNextTrackPreload()
@@ -975,8 +999,11 @@ internal class AndroidQueueCoordinator(
                     if (!PlaybackNetworkStateStore.current.connected || sessionId != queueSessionId || !isMyWaveQueue()) {
                         return@launch
                     }
-                    val currentId = player.currentSong.value?.id
+                    val currentSongNow = player.currentSong.value
+                    val currentId = currentSongNow?.id
                     val excludeIds = setOfNotNull(currentId)
+                    val excludeKeys = setOfNotNull(currentSongNow?.canonicalWaveKey()?.takeIf(String::isNotBlank))
+                    val recentLabels = listOfNotNull(currentSongNow?.wavePromptLabel())
                     val result =
                         engine.generateWaveSongs(
                             seedSong = null,
@@ -984,6 +1011,8 @@ internal class AndroidQueueCoordinator(
                             backgroundLabel = true,
                             pivotVibe = false,
                             excludeIds = excludeIds,
+                            excludeTrackKeys = excludeKeys,
+                            recentQueueLabels = recentLabels,
                             onEarlyBatchReady = { early ->
                                 scope.launch {
                                     if (PlaybackNetworkStateStore.current.connected && sessionId == queueSessionId && isMyWaveQueue()) {
@@ -1125,16 +1154,27 @@ internal class AndroidQueueCoordinator(
 
         val currentQueue = player.songQueue.value
         val existingIds = currentQueue.mapTo(HashSet(), SongItem::id)
+        val existingKeys = currentQueue.mapNotNullTo(HashSet()) { it.canonicalWaveKey().takeIf(String::isNotBlank) }
+        val recentLabels = currentQueue.takeLast(14).map { it.wavePromptLabel() }
         val addedInBatchIds = HashSet<String>(existingIds)
+        val addedInBatchKeys = HashSet<String>(existingKeys)
         var addedAnyEarly = false
 
         fun appendFreshSongs(candidates: List<SongItem>): Boolean {
             if (sessionId != queueSessionId || repeatMode.value != Player.REPEAT_MODE_OFF) return false
-            val liveQueueIds = player.songQueue.value.mapTo(HashSet(), SongItem::id)
+            val liveQueue = player.songQueue.value
+            val liveQueueIds = liveQueue.mapTo(HashSet(), SongItem::id)
+            val liveQueueKeys = liveQueue.mapNotNullTo(HashSet()) { it.canonicalWaveKey().takeIf(String::isNotBlank) }
             val fresh =
                 BlockedContent
                     .filterPlayableSongs(candidates)
-                    .filter { it.id !in liveQueueIds && addedInBatchIds.add(it.id) }
+                    .filter { song ->
+                        val k = song.canonicalWaveKey()
+                        song.id !in liveQueueIds &&
+                            (k.isBlank() || k !in liveQueueKeys) &&
+                            addedInBatchIds.add(song.id) &&
+                            (k.isBlank() || addedInBatchKeys.add(k))
+                    }
             if (fresh.isEmpty()) return false
             if (promoteWaveTitle && seedSong != null && !isMyWaveQueue()) {
                 queueTitleState.value = "Моя волна • ${seedSong.title}"
@@ -1156,6 +1196,8 @@ internal class AndroidQueueCoordinator(
                     backgroundLabel = true,
                     pivotVibe = false,
                     excludeIds = existingIds,
+                    excludeTrackKeys = existingKeys,
+                    recentQueueLabels = recentLabels,
                     onEarlyBatchReady = { early ->
                         scope.launch {
                             if (appendFreshSongs(early)) {

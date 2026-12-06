@@ -703,7 +703,29 @@ object TrackMatcher {
         }
 
     private val noiseKeywords =
-        listOf("official", "video", "audio", "lyrics", "lyric", "visualizer", "hd", "4k", "hq", "mv", "prod.", "feat.", "ft.")
+        listOf(
+            "official",
+            "video",
+            "audio",
+            "lyrics",
+            "lyric",
+            "visualizer",
+            "hd",
+            "4k",
+            "hq",
+            "mv",
+            "prod.",
+            "feat.",
+            "ft.",
+            "explicit",
+            "remaster",
+            "remastered",
+            "deluxe",
+            "bonus",
+            "album version",
+            "single version",
+            "original mix",
+        )
     private val bracketRegex = Regex("""\s*[\[(]([^)\]]*)[\])]""")
     private val featRegex = Regex("""\s+(?:feat\.|ft\.|featuring)\s+.*$""", RegexOption.IGNORE_CASE)
     private val nonWordRegex = Regex("""[^\p{L}\p{N}\s]""")

@@ -394,6 +394,7 @@ class MusicService :
     private var trackedLastElapsedMs: Long = 0L
     private var trackedAccumulatedPlayedMs: Long = 0L
     private var trackedDurationMs: Long = 0L
+    private var trackedHeardRecorded: Boolean = false
     private var trackedCompletedRecorded: Boolean = false
     private var trackedFinalized: Boolean = false
     private var trackedOfflineScrobbled: Boolean = false
@@ -1134,6 +1135,7 @@ class MusicService :
                     trackedLastElapsedMs = nowElapsed
                     trackedAccumulatedPlayedMs = 0L
                     trackedDurationMs = durationMs.coerceAtLeast(0L)
+                    trackedHeardRecorded = false
                     trackedCompletedRecorded = false
                     trackedFinalized = false
                     trackedOfflineScrobbled = false
@@ -1141,11 +1143,11 @@ class MusicService :
                 }
                 if (instanceId <= 0L || song == null) return@collect
 
-                val wallDelta = (nowElapsed - trackedLastElapsedMs).coerceIn(0L, 2_500L)
+                val wallDelta = (nowElapsed - trackedLastElapsedMs).coerceIn(0L, 30_000L)
                 val posDelta = safePos - trackedLastPositionMs
                 if (player.isPlaying.value) {
                     val speed = player.playbackSpeed().coerceAtLeast(1f)
-                    val maxExpectedDelta = (wallDelta * speed).toLong() + 1_200L
+                    val maxExpectedDelta = (wallDelta * speed).toLong() + 1_500L
                     if (posDelta > 0L && posDelta <= maxExpectedDelta) {
                         trackedAccumulatedPlayedMs += posDelta
                     }
@@ -1159,6 +1161,11 @@ class MusicService :
                         ?: song.duration?.times(1_000L)
                         ?: 0L
                 val playedMs = trackedAccumulatedPlayedMs
+
+                if (!trackedHeardRecorded && playedMs >= 4_000L) {
+                    trackedHeardRecorded = true
+                    AiWaveEngine.sharedInstance?.recordTrackHeard(song)
+                }
 
                 val reachedCompletion =
                     playedMs >= MIN_COMPLETION_PLAYED_MS &&

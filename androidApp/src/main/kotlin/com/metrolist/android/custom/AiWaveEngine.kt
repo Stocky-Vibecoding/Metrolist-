@@ -141,6 +141,12 @@ class AiWaveEngine(
                 excludeIds = excludeIds,
                 limit = (limit * 3).coerceAtLeast(36),
             )
+        val unplayedClean =
+            filterSongsByFeedback(
+                rawPool,
+                respectSessionSkips = true,
+                respectPlayedCooldown = true,
+            ).distinctBy { it.id }
         val feedbackClean =
             filterSongsByFeedback(
                 rawPool,
@@ -148,14 +154,33 @@ class AiWaveEngine(
                 respectPlayedCooldown = false,
             ).distinctBy { it.id }
 
-        val langMatched =
+        val langMatchedUnplayed =
+            unplayedClean.filter { song ->
+                val art = song.artists.joinToString(", ") { it.name }.trim()
+                WaveQualityValidator.matchesLanguageFilter(art, song.title, cfg.waveLanguage)
+            }
+        val langMatchedAll =
             feedbackClean.filter { song ->
                 val art = song.artists.joinToString(", ") { it.name }.trim()
                 WaveQualityValidator.matchesLanguageFilter(art, song.title, cfg.waveLanguage)
             }
 
         val combined = LinkedHashMap<String, SongItem>()
-        langMatched.forEach { combined[it.id] = withFallbackCover(it) }
+        langMatchedUnplayed.forEach { combined[it.id] = withFallbackCover(it) }
+        if (relaxFiltersIfEmpty && combined.size < limit) {
+            unplayedClean.forEach { song ->
+                if (combined.size < limit) {
+                    combined.putIfAbsent(song.id, withFallbackCover(song))
+                }
+            }
+        }
+        if (relaxFiltersIfEmpty && combined.size < limit) {
+            langMatchedAll.forEach { song ->
+                if (combined.size < limit) {
+                    combined.putIfAbsent(song.id, withFallbackCover(song))
+                }
+            }
+        }
         if (relaxFiltersIfEmpty && combined.size < limit) {
             feedbackClean.forEach { song ->
                 if (combined.size < limit) {
@@ -239,15 +264,26 @@ class AiWaveEngine(
             )
         }
 
-        val recentLikedPool =
-            filterSongsByFeedback(
-                orderedLikedSongsByRecency().take(24) +
-                    cfg.likedTracksBackup.take(24).mapNotNull { it.toStarterSongItem() },
-                respectSessionSkips = true,
-                respectPlayedCooldown = false,
+        val rawLikedSeed =
+            (
+                orderedLikedSongsByRecency().take(36) +
+                    cfg.likedTracksBackup.take(36).mapNotNull { it.toStarterSongItem() }
             ).filter { it.id.isNotBlank() && it.id !in excludeIds }
                 .distinctBy { it.id }
-                .shuffled()
+        val unplayedLikedPool =
+            filterSongsByFeedback(
+                rawLikedSeed,
+                respectSessionSkips = true,
+                respectPlayedCooldown = true,
+            ).shuffled()
+        val recentLikedPool =
+            unplayedLikedPool.ifEmpty {
+                filterSongsByFeedback(
+                    rawLikedSeed,
+                    respectSessionSkips = true,
+                    respectPlayedCooldown = false,
+                ).shuffled()
+            }
 
         return InstantWaveStarter(
             songs = recentLikedPool.take(limit),
@@ -408,14 +444,25 @@ class AiWaveEngine(
         return true
     }
 
+    /** Записывает трек в постоянный 12ч антиповтор после >=4с реального прослушивания. */
+    fun recordTrackHeard(song: SongItem) {
+        val artist = song.artists.joinToString(", ") { it.name }.trim()
+        if (song.title.isNotBlank()) {
+            configStore.markTrackHeard(artist = artist, title = song.title)
+        }
+    }
+
     fun recordSessionSkip(
         song: SongItem,
         isQuickSkip: Boolean = true,
         playedMs: Long = -1L,
     ) {
         val artist = song.artists.joinToString(", ") { it.name }.trim()
-        val key = CustomConfigStore.buildTrackKey(artist, song.title)
+        val key = CustomConfigStore.buildCanonicalTrackKey(artist, song.title)
         val now = System.currentTimeMillis()
+        if (song.title.isNotBlank()) {
+            configStore.markTrackHeard(artist = artist, title = song.title)
+        }
         if (key.isNotBlank()) {
             if (sessionSkippedUntilMs.size > 60) {
                 val expired = sessionSkippedUntilMs.filterValues { it <= now }.keys
@@ -544,7 +591,7 @@ class AiWaveEngine(
         artist: String,
         title: String,
     ): Boolean {
-        val key = CustomConfigStore.buildTrackKey(artist, title)
+        val key = CustomConfigStore.buildCanonicalTrackKey(artist, title)
         val until = sessionSkippedUntilMs[key] ?: return false
         if (System.currentTimeMillis() > until) {
             sessionSkippedUntilMs.remove(key)
@@ -568,6 +615,8 @@ class AiWaveEngine(
         pivotVibe: Boolean = false,
         isManualPivot: Boolean = false,
         excludeIds: Set<String> = emptySet(),
+        excludeTrackKeys: Set<String> = emptySet(),
+        recentQueueLabels: List<String> = emptyList(),
         onEarlyBatchReady: ((List<SongItem>) -> Unit)? = null,
     ): Result<List<SongItem>> =
         waveMutex.withLock {
@@ -652,6 +701,7 @@ class AiWaveEngine(
                         isManualPivot = isManualPivot,
                         requestCount = requestCount,
                         liveFreshHints = preloadedFreshPool?.suggestions.orEmpty().take(18),
+                        recentQueueLabels = recentQueueLabels,
                     )
 
                 val (geminiResult, liveFreshResult) =
@@ -708,7 +758,12 @@ class AiWaveEngine(
                                     realFreshPool = directMixFreshPool,
                                     forceAllFresh = wantsStrictFresh,
                                 )
-                            val feedbackClean = filterSuggestionsByFeedback(mergedSuggestions, respectPlayedCooldown = true)
+                            val feedbackClean =
+                                filterSuggestionsByFeedback(mergedSuggestions, respectPlayedCooldown = true)
+                                    .filter { sug ->
+                                        val k = CustomConfigStore.buildCanonicalTrackKey(sug.artist, sug.title)
+                                        k.isBlank() || k !in excludeTrackKeys
+                                    }
                             val filtered =
                                 if (balanceLanguages) {
                                     interleaveSuggestionsByLanguage(feedbackClean)
@@ -732,8 +787,11 @@ class AiWaveEngine(
                                         maxAgeDays = maxAgeDaysForFresh,
                                         knownReleaseDates = knownReleaseDates,
                                         balanceLanguages = balanceLanguages,
-                                    ).filter { it.song.id !in excludeIds }
-                                        .filter { isCandidateFeedbackClean(it.song, respectPlayedCooldown = true) }
+                                    ).filter { cand ->
+                                        val art = cand.song.artists.joinToString(", ") { it.name }.trim()
+                                        val k = CustomConfigStore.buildCanonicalTrackKey(art, cand.song.title)
+                                        cand.song.id !in excludeIds && (k.isBlank() || k !in excludeTrackKeys)
+                                    }.filter { isCandidateFeedbackClean(it.song, respectPlayedCooldown = true) }
 
                                 val earlyPicked =
                                     selectEarlyStarterSongs(
@@ -756,9 +814,9 @@ class AiWaveEngine(
 
                                 val earlyIds = earlyEmittedSongs.mapTo(HashSet()) { it.id }
                                 val earlyKeys =
-                                    earlyEmittedSongs.mapTo(HashSet()) { s ->
+                                    earlyEmittedSongs.mapTo(HashSet(excludeTrackKeys)) { s ->
                                         val art = s.artists.joinToString(", ") { it.name }.trim()
-                                        CustomConfigStore.buildTrackKey(art, s.title)
+                                        CustomConfigStore.buildCanonicalTrackKey(art, s.title)
                                     }
                                 val earlyRuCount =
                                     earlyEmittedSongs.count { s ->
@@ -779,7 +837,7 @@ class AiWaveEngine(
                                         ).filter { it.song.id !in excludeIds && it.song.id !in earlyIds }
                                             .filter { cand ->
                                                 val art = cand.song.artists.joinToString(", ") { it.name }.trim()
-                                                val k = CustomConfigStore.buildTrackKey(art, cand.song.title)
+                                                val k = CustomConfigStore.buildCanonicalTrackKey(art, cand.song.title)
                                                 (k.isBlank() || k !in earlyKeys) &&
                                                     isCandidateFeedbackClean(cand.song, respectPlayedCooldown = true)
                                             }
@@ -814,8 +872,11 @@ class AiWaveEngine(
                                         maxAgeDays = maxAgeDaysForFresh,
                                         knownReleaseDates = knownReleaseDates,
                                         balanceLanguages = balanceLanguages,
-                                    ).filter { it.song.id !in excludeIds }
-                                        .filter { isCandidateFeedbackClean(it.song, respectPlayedCooldown = true) }
+                                    ).filter { cand ->
+                                        val art = cand.song.artists.joinToString(", ") { it.name }.trim()
+                                        val k = CustomConfigStore.buildCanonicalTrackKey(art, cand.song.title)
+                                        cand.song.id !in excludeIds && (k.isBlank() || k !in excludeTrackKeys)
+                                    }.filter { isCandidateFeedbackClean(it.song, respectPlayedCooldown = true) }
 
                                 diversifyWaveCandidates(
                                     candidates = resolved,
@@ -839,8 +900,11 @@ class AiWaveEngine(
                                         maxAgeDays = FRESH_MAX_AGE_DAYS,
                                         knownReleaseDates = knownReleaseDates,
                                         balanceLanguages = balanceLanguages,
-                                    ).filter { it.song.id !in excludeIds }
-                                        .filter { isCandidateFeedbackClean(it.song, respectPlayedCooldown = true) }
+                                    ).filter { cand ->
+                                        val art = cand.song.artists.joinToString(", ") { it.name }.trim()
+                                        val k = CustomConfigStore.buildCanonicalTrackKey(art, cand.song.title)
+                                        cand.song.id !in excludeIds && (k.isBlank() || k !in excludeTrackKeys)
+                                    }.filter { isCandidateFeedbackClean(it.song, respectPlayedCooldown = true) }
                                 diversifyWaveCandidates(
                                     candidates = freshFallback,
                                     cfg = cfg,
@@ -1846,6 +1910,7 @@ class AiWaveEngine(
         isManualPivot: Boolean = false,
         requestCount: Int = DEFAULT_WAVE_BATCH_SIZE,
         liveFreshHints: List<AiTrackSuggestion> = emptyList(),
+        recentQueueLabels: List<String> = emptyList(),
     ): String {
         val nowMs = System.currentTimeMillis()
         val fmt = SimpleDateFormat("yyyy-MM", Locale.US)
@@ -1960,6 +2025,15 @@ class AiWaveEngine(
             appendLine("Не добавляй случайную попсу или треки из несовместимых жанров. Каждый трек должен органично переходить в следующий.")
             appendLine("Только реальные существующие студийные треки — БЕЗ slowed/reverb, sped up, nightcore, сниппетов, tiktok-ремиксов, 8D, каверов и караоке.")
             appendLine("Не ставь одного артиста подряд и максимум 2 трека одного артиста в пачке.")
+            val recentPlayedHints =
+                (recentQueueLabels + configStore.getRecentPlayedTrackHints(limit = 30))
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .take(35)
+            if (recentPlayedHints.isNotEmpty()) {
+                appendLine("НЕ ПОВТОРЯЙ (уже играло за последние 12 часов или уже в очереди): ${recentPlayedHints.joinToString("; ")}.")
+            }
             appendFeedbackHints(cfg, includeSessionSkips = true)
         }
     }
