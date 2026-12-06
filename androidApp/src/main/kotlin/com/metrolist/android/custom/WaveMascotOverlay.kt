@@ -1125,7 +1125,8 @@ fun WaveHomeScreen(
         val startSongId = currentSong?.id
         val startQueueTitle = conn.queueTitle.value
         val excludeCurrent = setOfNotNull(startSongId)
-        val keepCurrentPlaying = currentSong != null && isPlaying
+        val keepCurrentPlaying =
+            currentSong != null && (isPlaying || conn.isPlaying.value || conn.playbackState.value.name == "BUFFERING")
         MascotEventPhrases.emitLateNightIfApplicable()
 
         if (!PlaybackNetworkStateStore.current.connected) {
@@ -1259,19 +1260,45 @@ fun WaveHomeScreen(
         val startSongId = currentSong?.id
         val startQueueTitle = conn.queueTitle.value
         val excludeCurrent = setOfNotNull(startSongId)
+        val keepCurrentPlaying =
+            currentSong != null && (isPlaying || conn.isPlaying.value || conn.playbackState.value.name == "BUFFERING")
+
+        if (!PlaybackNetworkStateStore.current.connected) {
+            waveGenJob?.cancel()
+            val offlineSongs = aiWaveEngine.buildOfflineWaveSongs(excludeIds = excludeCurrent, limit = 24)
+            if (offlineSongs.isEmpty()) {
+                Toast.makeText(context, "Нет интернета — локальный кэш волны пуст", Toast.LENGTH_SHORT).show()
+                return
+            }
+            if (keepCurrentPlaying) {
+                conn.replaceUpcomingWaveQueue(offlineSongs, promoteWaveTitle = true)
+            } else {
+                conn.playQueue(
+                    songs = offlineSongs,
+                    queueTitle = "Моя волна",
+                    finite = false,
+                    forceStartPlaying = true,
+                )
+            }
+            conn.markWaveOfflineFallback(true)
+            MascotEventPhrases.emit(MascotEventType.OFFLINE_WAVE_FALLBACK)
+            return
+        }
 
         fun canApplyWaveToPlayer(): Boolean {
             val activeTitle = conn.queueTitle.value
             val activeSongId = conn.currentSong.value?.id
             val stillOnStartTrack = activeTitle == startQueueTitle && activeSongId == startSongId
-            val alreadyInWave = activeTitle == "Моя волна"
+            val alreadyInWave = activeTitle?.startsWith("Моя волна") == true
             return stillOnStartTrack || alreadyInWave
         }
 
+        // Если трек уже играет — не обрываем его по середине: он спокойно доигрывает до конца,
+        // а следующий трек сразу пойдёт уже из новой развёрнутой волны.
         waveGenJob?.cancel()
         waveGenJob =
             scope.launch {
-                var earlyStarted = false
+                var earlyStarted = keepCurrentPlaying
                 aiWaveEngine
                     .generateWaveSongs(
                         backgroundLabel = false,
@@ -1279,7 +1306,11 @@ fun WaveHomeScreen(
                         isManualPivot = true,
                         excludeIds = excludeCurrent,
                         onEarlyBatchReady = { early ->
-                            if (canApplyWaveToPlayer()) {
+                            if (keepCurrentPlaying) {
+                                if (canApplyWaveToPlayer()) {
+                                    conn.replaceUpcomingWaveQueue(early, promoteWaveTitle = true)
+                                }
+                            } else if (canApplyWaveToPlayer()) {
                                 earlyStarted = true
                                 conn.playQueue(
                                     songs = early,
@@ -1290,9 +1321,16 @@ fun WaveHomeScreen(
                             }
                         },
                     ).onSuccess { fresh ->
-                        if (earlyStarted) {
-                            if (conn.queueTitle.value == "Моя волна") {
+                        val isOfflineNow = !PlaybackNetworkStateStore.current.connected
+                        if (keepCurrentPlaying) {
+                            if (canApplyWaveToPlayer()) {
+                                conn.replaceUpcomingWaveQueue(fresh, promoteWaveTitle = true)
+                                if (isOfflineNow) conn.markWaveOfflineFallback(true)
+                            }
+                        } else if (earlyStarted) {
+                            if (conn.queueTitle.value?.startsWith("Моя волна") == true) {
                                 conn.replaceUpcomingWaveQueue(fresh)
+                                if (isOfflineNow) conn.markWaveOfflineFallback(true)
                             }
                         } else if (canApplyWaveToPlayer()) {
                             conn.playQueue(
@@ -1301,10 +1339,23 @@ fun WaveHomeScreen(
                                 finite = false,
                                 forceStartPlaying = true,
                             )
+                            if (isOfflineNow) conn.markWaveOfflineFallback(true)
                         }
                     }.onFailure { err ->
                         if (!earlyStarted && canApplyWaveToPlayer()) {
-                            Toast.makeText(context, err.message ?: "Не удалось развернуть волну", Toast.LENGTH_SHORT).show()
+                            val offlineFallback = aiWaveEngine.buildOfflineWaveSongs(excludeIds = excludeCurrent, limit = 20)
+                            if (!PlaybackNetworkStateStore.current.connected && offlineFallback.isNotEmpty()) {
+                                conn.playQueue(
+                                    songs = offlineFallback,
+                                    queueTitle = "Моя волна",
+                                    finite = false,
+                                    forceStartPlaying = true,
+                                )
+                                conn.markWaveOfflineFallback(true)
+                                MascotEventPhrases.emit(MascotEventType.OFFLINE_WAVE_FALLBACK)
+                            } else {
+                                Toast.makeText(context, err.message ?: "Не удалось развернуть волну", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     }
             }
