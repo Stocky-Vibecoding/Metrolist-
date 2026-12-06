@@ -2705,29 +2705,36 @@ class AiWaveEngine(
         var sharedInstance: AiWaveEngine? = null
             private set
 
+        private val PLAYLIST_KEYWORD_REGEX =
+            Regex(
+                "(?<![\\p{L}\\p{N}])(плейлист|подборк|микс|радио|вайб|атмосфер|настроен|тренировк|ночной|ночная|ночное|playlist|vibe)",
+                RegexOption.IGNORE_CASE,
+            )
+
+        private val PLAYLIST_PHRASES =
+            listOf(
+                "в машину",
+                "для машины",
+                "в дорогу",
+                "под ночь",
+                "на тренировку",
+                "для тренировок",
+                "для бега",
+                "под дождь",
+                "для работы",
+                "для учебы",
+                "для учёбы",
+                "для сна",
+                "похожие на",
+                "в стиле",
+                "моя волна",
+            )
+
         fun isPlaylistLikeQuery(rawQuery: String): Boolean {
             val q = rawQuery.trim().lowercase()
             if (q.isBlank()) return false
-            val keywords =
-                listOf(
-                    "плейлист",
-                    "подборка",
-                    "волна",
-                    "микс",
-                    "радио",
-                    "атмосфер",
-                    "настроен",
-                    "в машину",
-                    "для машины",
-                    "под ночь",
-                    "ночной",
-                    "тренировк",
-                    "кач",
-                    "playlist",
-                )
-            if (keywords.any { q.contains(it) }) return true
-            val words = q.split(Regex("\\s+")).filter { it.isNotBlank() }
-            return words.size >= 4 && !q.contains(" - ") && !q.contains(" — ")
+            if (PLAYLIST_PHRASES.any { q.contains(it) }) return true
+            return PLAYLIST_KEYWORD_REGEX.containsMatchIn(q)
         }
     }
 }

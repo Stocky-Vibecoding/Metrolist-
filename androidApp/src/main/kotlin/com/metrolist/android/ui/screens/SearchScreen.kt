@@ -174,6 +174,7 @@ fun SearchScreen(
 
     val aiWaveEngine: AiWaveEngine = koinInject()
     var dismissedAiQuery by rememberSaveable { mutableStateOf<String?>(null) }
+    var manualAiQuery by rememberSaveable { mutableStateOf<String?>(null) }
 
     val searchUiState by searchViewModel.shared.uiState.collectAsState()
     val query = searchUiState.query
@@ -307,6 +308,7 @@ fun SearchScreen(
         dismissKeyboardAndFocus()
         isResultsPage = false
         dismissedAiQuery = null
+        manualAiQuery = null
         searchViewModel.hasRequestedInitialFocus = false
         selectedFilterState?.let { searchViewModel.shared.clearFilter() }
         searchViewModel.shared.resetSearch()
@@ -377,6 +379,9 @@ fun SearchScreen(
             focusManager.clearFocus(force = true)
             if (!routeYouTubeUrl(normalized)) {
                 dismissedAiQuery = null
+                if (manualAiQuery != normalized) {
+                    manualAiQuery = null
+                }
                 isResultsPage = true
                 searchViewModel.shared.onQueryChange(normalized)
                 searchViewModel.shared.searchQuery(normalized)
@@ -482,10 +487,14 @@ fun SearchScreen(
                     }
                 val trimmedQuery = effectiveUiState.query.trim()
                 val isPlaylistLike = AiWaveEngine.isPlaylistLikeQuery(trimmedQuery)
+                val isAiActiveForQuery =
+                    (isPlaylistLike || manualAiQuery == trimmedQuery) && dismissedAiQuery != trimmedQuery
                 val showAiPlaylistPanel =
-                    submitted && isResultsPage && isPlaylistLike && dismissedAiQuery != trimmedQuery
+                    submitted && isResultsPage && trimmedQuery.isNotBlank() && isAiActiveForQuery
                 val showAiQuickTrigger =
-                    !showAiPlaylistPanel && isPlaylistLike && trimmedQuery.isNotBlank() && dismissedAiQuery != trimmedQuery
+                    !showAiPlaylistPanel && !isResultsPage && isPlaylistLike && trimmedQuery.isNotBlank() && dismissedAiQuery != trimmedQuery
+                val showAiManualButton =
+                    !showAiPlaylistPanel && submitted && isResultsPage && trimmedQuery.isNotBlank()
 
                 Column(
                     modifier =
@@ -509,14 +518,19 @@ fun SearchScreen(
                             SharedSearchBar(
                                 query = effectiveUiState.query,
                                 onQueryChange = { newText ->
-                                    if (dismissedAiQuery != null && dismissedAiQuery != newText.trim()) {
+                                    val nextTrimmed = newText.trim()
+                                    if (dismissedAiQuery != null && dismissedAiQuery != nextTrimmed) {
                                         dismissedAiQuery = null
+                                    }
+                                    if (manualAiQuery != null && manualAiQuery != nextTrimmed) {
+                                        manualAiQuery = null
                                     }
                                     searchViewModel.shared.onQueryChange(newText)
                                 },
                                 onSearch = submitSearch,
                                 onClear = {
                                     dismissedAiQuery = null
+                                    manualAiQuery = null
                                     searchViewModel.shared.onQueryChange("")
                                 },
                                 onBack = returnToMainSearch,
@@ -565,10 +579,55 @@ fun SearchScreen(
                                     )
                                 }
                                 Button(
-                                    onClick = { submitSearch(trimmedQuery) },
+                                    onClick = {
+                                        dismissedAiQuery = null
+                                        manualAiQuery = trimmedQuery
+                                        submitSearch(trimmedQuery)
+                                    },
                                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                                 ) {
                                     Text("Собрать")
+                                }
+                            }
+                        }
+                    }
+
+                    if (showAiManualButton) {
+                        Row(
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            Surface(
+                                onClick = {
+                                    dismissKeyboardAndFocus()
+                                    dismissedAiQuery = null
+                                    manualAiQuery = trimmedQuery
+                                },
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = MetrolistIcons.Outlined.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = "ИИ-подборка",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                    )
                                 }
                             }
                         }
@@ -580,7 +639,10 @@ fun SearchScreen(
                             horizontalAlignment = Alignment.End,
                         ) {
                             TextButton(
-                                onClick = { dismissedAiQuery = trimmedQuery },
+                                onClick = {
+                                    dismissedAiQuery = trimmedQuery
+                                    manualAiQuery = null
+                                },
                                 modifier = Modifier.padding(end = 16.dp),
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                             ) {
