@@ -114,7 +114,12 @@ internal class AndroidQueueCoordinator(
     private var autoLoadMoreJob: Job? = null
     private var autoPivotJob: Job? = null
     private var pendingWaveSkipJob: Job? = null
+    private var networkWaveRestoreJob: Job? = null
     private val waveRefillNudge = MutableStateFlow(0L)
+
+    @Volatile
+    var isWaveInOfflineFallback: Boolean = false
+        private set
     private val _playlistPage = MutableStateFlow<PlaylistPage?>(null)
     val playlistPageState = _playlistPage.asStateFlow()
     var playlistPage: PlaylistPage?
@@ -287,6 +292,9 @@ internal class AndroidQueueCoordinator(
         autoPivotJob = null
         pendingWaveSkipJob?.cancel()
         pendingWaveSkipJob = null
+        networkWaveRestoreJob?.cancel()
+        networkWaveRestoreJob = null
+        isWaveInOfflineFallback = false
         lastAutoLoadedSongId = null
         transitions.cancelAndroidCrossfade()
         transitions.cancelNextTrackPreload()
@@ -345,6 +353,17 @@ internal class AndroidQueueCoordinator(
         if (saved.songs.isEmpty() || saved.currentIndex !in saved.songs.indices) {
             savedWaveSession = null
             return false
+        }
+        if (!PlaybackNetworkStateStore.current.connected) {
+            val savedTrack = saved.songs[saved.currentIndex]
+            val hasLocal =
+                savedTrack.isLocal ||
+                    savedTrack.id.startsWith("local_") ||
+                    CustomMediaCacheManager.hasLocalFileFast(savedTrack.id) ||
+                    CustomMediaCacheManager.hasLocalFile(savedTrack.id)
+            if (!hasLocal) {
+                return false
+            }
         }
         savedWaveSession = null
         playQueue(
@@ -885,16 +904,110 @@ internal class AndroidQueueCoordinator(
         return additions.isNotEmpty()
     }
 
-    fun replaceUpcomingWaveQueue(songs: List<SongItem>) {
+    fun markWaveOfflineFallback(active: Boolean) {
+        isWaveInOfflineFallback = active
+    }
+
+    fun replaceUpcomingWaveQueue(
+        songs: List<SongItem>,
+        promoteWaveTitle: Boolean = false,
+        markOfflineFallback: Boolean = false,
+    ) {
         if (songs.isEmpty()) return
         autoLoadMoreJob?.cancel()
         autoLoadMoreJob = null
         transitions.cancelNextTrackPreload()
+        if (promoteWaveTitle && !isMyWaveQueue()) {
+            queueTitleState.value = "Моя волна"
+            queueChipsState.value = emptyList()
+            isFiniteQueue = false
+        }
+        isWaveInOfflineFallback = markOfflineFallback
         player.replaceUpcomingQueue(songs)
         queuedSongIds.clear()
         queuedSongIds.addAll(player.songQueue.value.map(SongItem::id))
         onSave()
+        if (!markOfflineFallback && PlaybackNetworkStateStore.current.connected) {
+            CustomMediaCacheManager.preloadUpcomingTracks(
+                songs = songs,
+                vibeTag = AiWaveEngine.sharedInstance?.currentVibeTag(),
+            )
+        }
         waveRefillNudge.value += 1L
+    }
+
+    /**
+     * Мгновенно подкидывает треки из 4 ГБ кэша сразу после текущего трека и переключает на них,
+     * чтобы при обрыве интернета в «Моей волне» музыка не замолкала.
+     */
+    fun insertOfflineFallbackAndAdvance(offlineSongs: List<SongItem>): Boolean {
+        if (offlineSongs.isEmpty()) return false
+        if (AndroidListenTogetherManager.isGuestPlaybackLocked || AndroidDeviceConnect.manager.remote.isActive) {
+            return false
+        }
+        autoLoadMoreJob?.cancel()
+        autoLoadMoreJob = null
+        transitions.cancelNextTrackPreload()
+        isWaveInOfflineFallback = true
+        player.replaceUpcomingQueue(offlineSongs)
+        queuedSongIds.clear()
+        queuedSongIds.addAll(player.songQueue.value.map(SongItem::id))
+        onSave()
+        player.skipToNext(resumePlayback = true)
+        return true
+    }
+
+    /**
+     * Мягкий возврат в онлайн: когда интернет снова появился, текущий кэшированный трек
+     * спокойно доигрывает до конца, а весь хвост после него заменяется свежей онлайн-волной.
+     */
+    fun refreshWaveTailAfterNetworkRestored() {
+        val engine = AiWaveEngine.sharedInstance ?: return
+        if (!isMyWaveQueue() || !isWaveInOfflineFallback) return
+        if (networkWaveRestoreJob?.isActive == true) return
+        if (AndroidDeviceConnect.manager.remote.isFollowing || AndroidListenTogetherManager.isGuestPlaybackLocked) return
+
+        val sessionId = queueSessionId
+        networkWaveRestoreJob =
+            scope.launch {
+                try {
+                    kotlinx.coroutines.delay(1_200L)
+                    if (!PlaybackNetworkStateStore.current.connected || sessionId != queueSessionId || !isMyWaveQueue()) {
+                        return@launch
+                    }
+                    val currentId = player.currentSong.value?.id
+                    val excludeIds = setOfNotNull(currentId)
+                    val result =
+                        engine.generateWaveSongs(
+                            seedSong = null,
+                            count = AiWaveEngine.DEFAULT_WAVE_BATCH_SIZE,
+                            backgroundLabel = true,
+                            pivotVibe = false,
+                            excludeIds = excludeIds,
+                            onEarlyBatchReady = { early ->
+                                scope.launch {
+                                    if (PlaybackNetworkStateStore.current.connected && sessionId == queueSessionId && isMyWaveQueue()) {
+                                        val clean = BlockedContent.filterPlayableSongs(early).filter { it.id != currentId }
+                                        if (clean.isNotEmpty()) {
+                                            replaceUpcomingWaveQueue(clean, promoteWaveTitle = false, markOfflineFallback = false)
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                    val fresh = result.getOrNull().orEmpty()
+                    if (fresh.isNotEmpty() && PlaybackNetworkStateStore.current.connected && sessionId == queueSessionId && isMyWaveQueue()) {
+                        val clean = BlockedContent.filterPlayableSongs(fresh).filter { it.id != currentId }
+                        if (clean.isNotEmpty()) {
+                            replaceUpcomingWaveQueue(clean, promoteWaveTitle = false, markOfflineFallback = false)
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Timber.tag(TAG).w("Wave online refresh after reconnect failed: %s", e.message)
+                }
+            }
     }
 
     fun observeAutoLoadMore() {
@@ -1055,6 +1168,18 @@ internal class AndroidQueueCoordinator(
         if (sessionId != queueSessionId || repeatMode.value != Player.REPEAT_MODE_OFF) return false
 
         val addedFinal = appendFreshSongs(result.getOrNull().orEmpty())
+        if (!PlaybackNetworkStateStore.current.connected && (addedFinal || addedAnyEarly)) {
+            isWaveInOfflineFallback = true
+        } else if (PlaybackNetworkStateStore.current.connected && (addedFinal || addedAnyEarly)) {
+            val q = player.songQueue.value
+            val idx = player.currentMediaItemIndex.value
+            if (idx in q.indices && idx + 1 < q.size) {
+                CustomMediaCacheManager.preloadUpcomingTracks(
+                    songs = q.drop(idx + 1),
+                    vibeTag = engine.currentVibeTag(),
+                )
+            }
+        }
         waveRefillNudge.value += 1L
         return addedFinal || addedAnyEarly
     }

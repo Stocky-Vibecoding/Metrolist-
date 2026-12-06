@@ -48,6 +48,7 @@ import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.exoplayer.util.EventLogger
 import com.metrolist.android.BuildConfig
+import com.metrolist.android.custom.CustomMediaCacheManager
 import com.metrolist.android.custom.HybridStreamResolver
 import com.metrolist.innertubex.sabr.ExperimentalSabrApi
 import com.metrolist.innertubex.sabr.SabrVideoStream
@@ -141,7 +142,7 @@ private const val SWITCH_READY_BUFFER_MS = 500L
 private const val SWITCH_RETARGET_THRESHOLD_MS = 100L
 private const val MAX_SWITCH_RETARGETS = 3
 private const val STATE_UPDATE_INTERVAL_MS = 100L
-private const val BUFFERING_STALL_TIMEOUT_MS = 5_500L
+private const val BUFFERING_STALL_TIMEOUT_MS = 4_500L
 private const val VK_NETWORK_RECOVERY_DEBOUNCE_MS = 2_500L
 
 private const val SMOOTH_PAUSE_FADE_MS = 160L
@@ -1092,7 +1093,7 @@ class ExoPlaybackPlayer(
                         return@collectLatest
                     }
                     val nowBufferedMs = exo.bufferedPosition.coerceAtLeast(0L)
-                    if (nowBufferedMs > lastBufferedMs + 500L && graceWindowsLeft > 0) {
+                    if (PlaybackNetworkStateStore.current.connected && nowBufferedMs > lastBufferedMs + 500L && graceWindowsLeft > 0) {
                         // На медленной сети буфер реально растёт — даём ещё одно окно перед отказом
                         lastBufferedMs = nowBufferedMs
                         graceWindowsLeft -= 1
@@ -1100,16 +1101,23 @@ class ExoPlaybackPlayer(
                     }
                     break
                 }
-                if (!PlaybackNetworkStateStore.current.connected) return@collectLatest
+                val isOfflineNow = !PlaybackNetworkStateStore.current.connected
+                CustomMediaCacheManager.recordNetworkFailure()
                 Timber.tag(MUSIC_VIDEO_TAG).w(
-                    "Stream buffering watchdog triggered videoId=%s client=%s",
+                    "Stream buffering watchdog triggered videoId=%s client=%s offline=%s",
                     watchedResource.videoId,
                     watchedResource.clientName,
+                    isOfflineNow.toString(),
                 )
                 emitPlaybackFailure(
                     PlaybackFailure(
-                        stage = "buffering_watchdog",
-                        message = "Stream buffering stalled after ${BUFFERING_STALL_TIMEOUT_MS}ms",
+                        stage = if (isOfflineNow) "buffering_watchdog_offline" else "buffering_watchdog",
+                        message =
+                            if (isOfflineNow) {
+                                "Stream buffering stalled while offline after ${BUFFERING_STALL_TIMEOUT_MS}ms"
+                            } else {
+                                "Stream buffering stalled after ${BUFFERING_STALL_TIMEOUT_MS}ms"
+                            },
                         cause = TimeoutException("Buffering watchdog exceeded ${BUFFERING_STALL_TIMEOUT_MS}ms"),
                         sourceName = "Media3",
                         videoId = watchedResource.videoId,
@@ -1117,8 +1125,8 @@ class ExoPlaybackPlayer(
                         playbackPositionMs = getRealtimePositionMs(),
                         resumePlayback = wantsPlayback,
                         isMediaSourceFailure = true,
-                        shouldExcludePlaybackProfile = true,
-                        category = PlaybackFailureCategory.TIMEOUT,
+                        shouldExcludePlaybackProfile = !isOfflineNow,
+                        category = if (isOfflineNow) PlaybackFailureCategory.NETWORK else PlaybackFailureCategory.TIMEOUT,
                     ),
                 )
             }

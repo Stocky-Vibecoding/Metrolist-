@@ -1085,7 +1085,9 @@ class CustomCatalogProvider(
         var processed = 0
         val resolvedBackups = mutableListOf<LikedTrackBackup>()
 
-        for (batch in targetTracks.chunked(5)) {
+        // Добавляем в обратном порядке (300 -> 299 -> ... -> 1), так как SongLikeState.toggleLike
+        // вставляет каждый новый лайк в начало списка — итоговый порядок 1 в 1 совпадает с исходным сервисом.
+        for (batch in targetTracks.asReversed().chunked(5)) {
             val matchedSongs =
                 coroutineScope {
                     batch.map { ext ->
@@ -1145,7 +1147,7 @@ class CustomCatalogProvider(
         }
 
         if (resolvedBackups.isNotEmpty()) {
-            configStore.mergeImportedLikes(resolvedBackups)
+            configStore.mergeImportedLikes(resolvedBackups.asReversed())
         }
 
         return LibraryImportSummary(
@@ -1252,9 +1254,17 @@ class CustomCatalogProvider(
                         headers = headers,
                     ) ?: continue
                 val arr = JSONObject(body).optJSONArray("result") ?: continue
+                val byId = HashMap<String, ExternalCatalogTrack>(chunk.size)
                 for (i in 0 until arr.length()) {
                     val item = arr.optJSONObject(i) ?: continue
-                    parseYandexTrack(item)?.let(allTracks::add)
+                    val rawId = item.optString("id").trim()
+                    val parsed = parseYandexTrack(item) ?: continue
+                    if (rawId.isNotBlank()) byId[rawId] = parsed
+                }
+                for (reqId in chunk) {
+                    val bareId = reqId.substringBefore(':')
+                    val matched = byId[reqId] ?: byId[bareId]
+                    if (matched != null) allTracks.add(matched)
                 }
                 onBatchFetched(allTracks.size)
                 if (allTracks.size >= maxTracksCap) break

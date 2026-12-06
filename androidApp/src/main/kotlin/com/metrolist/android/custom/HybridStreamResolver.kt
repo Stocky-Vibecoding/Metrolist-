@@ -403,7 +403,7 @@ object CustomMediaCacheManager {
     const val MAX_LIKED_CACHE_BYTES = 1L * 1024L * 1024L * 1024L
     private const val TAG = "CustomMediaCache"
     private const val UNSTABLE_WINDOW_MS = 10 * 60 * 1_000L
-    private const val NORMAL_PRELOAD_COUNT = 3
+    private const val NORMAL_PRELOAD_COUNT = 4
     private const val UNSTABLE_PRELOAD_COUNT = 6
     private const val HQ_TRANSCODE_BITRATE_BPS = 192_000
 
@@ -419,6 +419,9 @@ object CustomMediaCacheManager {
 
     @Volatile
     private var preloadQueueJob: Job? = null
+
+    @Volatile
+    private var lastPreloadTargetIds: List<String> = emptyList()
 
     @Volatile
     var systemDownloadLikeHook: ((SongItem) -> Unit)? = null
@@ -609,7 +612,10 @@ object CustomMediaCacheManager {
                 .toList()
         if (targets.isEmpty()) return
 
-        setProtectedTrackIds(targets.map { it.id })
+        val targetIds = targets.map { it.id }
+        setProtectedTrackIds(targetIds)
+        if (preloadQueueJob?.isActive == true && targetIds == lastPreloadTargetIds) return
+        lastPreloadTargetIds = targetIds
 
         preloadQueueJob?.cancel()
         preloadQueueJob =

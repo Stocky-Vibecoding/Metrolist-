@@ -544,9 +544,12 @@ class PlayerConnection(
             }
     }
 
-    fun replaceUpcomingWaveQueue(songs: List<SongItem>) {
+    fun replaceUpcomingWaveQueue(
+        songs: List<SongItem>,
+        promoteWaveTitle: Boolean = false,
+    ) {
         if (songs.isEmpty()) return
-        if (deferUntilConnected { replaceUpcomingWaveQueue(songs) }) return
+        if (deferUntilConnected { replaceUpcomingWaveQueue(songs, promoteWaveTitle = promoteWaveTitle) }) return
         val player = musicService?.player ?: return
         val snapshot = player.queueSnapshot()
         val playedOrCurrentIds =
@@ -567,8 +570,13 @@ class PlayerConnection(
                 forceStartPlaying = true,
             )
         } else {
-            musicService?.replaceUpcomingWaveQueue(upcoming)
+            musicService?.replaceUpcomingWaveQueue(upcoming, promoteWaveTitle = promoteWaveTitle)
         }
+    }
+
+    fun markWaveOfflineFallback(active: Boolean) {
+        if (deferUntilConnected { markWaveOfflineFallback(active) }) return
+        musicService?.markWaveOfflineFallback(active)
     }
 
     fun restoreSavedWaveSession(): Boolean = musicService?.restoreSavedWaveSession() == true
@@ -667,10 +675,12 @@ class PlayerConnection(
 
                 if (!isInitialBulkLoad && added.isNotEmpty()) {
                     val cachingEnabled = HybridStreamResolver.isCachingEnabled()
+                    val likedById = SongLikeState.likedSongs.associateBy { it.id }
                     for (songId in added) {
                         val song =
                             _currentSong.value?.takeIf { it.id == songId }
                                 ?: _queueSnapshot.value.displayedItems.firstOrNull { it.id == songId }
+                                ?: likedById[songId]
                                 ?: continue
                         AiWaveEngine.sharedInstance?.recordLike(song)
                         if (cachingEnabled) {

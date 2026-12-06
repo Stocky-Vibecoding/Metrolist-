@@ -52,6 +52,8 @@ import com.metrolist.android.custom.CustomConfigStore
 import com.metrolist.android.custom.CustomMediaCacheManager
 import com.metrolist.android.custom.HybridStreamResolver
 import com.metrolist.android.custom.LastFmOfflineBuffer
+import com.metrolist.android.custom.MascotEventPhrases
+import com.metrolist.android.custom.MascotEventType
 import com.metrolist.android.custom.PendingScrobble
 import com.metrolist.android.data.PlayHistoryRepository
 import com.metrolist.android.deviceconnect.AndroidDeviceConnect
@@ -190,7 +192,7 @@ private const val QUEUE_RESOLVE_RETRY_DELAY_MS = 350L
 private const val QUICK_SKIP_MIN_PLAYED_MS = 1_200L
 private const val QUICK_SKIP_THRESHOLD_MS = 28_000L
 private const val MIN_COMPLETION_PLAYED_MS = 15_000L
-private const val PRELOAD_SETTLE_DELAY_MS = 2_500L
+private const val PRELOAD_SETTLE_DELAY_MS = 1_200L
 
 internal suspend fun observeAndroidScrobbles(
     player: AndroidPlaybackPlayer,
@@ -1008,8 +1010,49 @@ class MusicService :
         }
     }
 
-    internal fun replaceUpcomingWaveQueue(songs: List<SongItem>) {
-        queueCoordinator.replaceUpcomingWaveQueue(songs)
+    internal fun replaceUpcomingWaveQueue(
+        songs: List<SongItem>,
+        promoteWaveTitle: Boolean = false,
+    ) {
+        queueCoordinator.replaceUpcomingWaveQueue(songs, promoteWaveTitle = promoteWaveTitle)
+    }
+
+    internal fun markWaveOfflineFallback(active: Boolean) {
+        queueCoordinator.markWaveOfflineFallback(active)
+    }
+
+    private suspend fun fallbackToOfflineCacheInWave(excludeSongId: String?): Boolean {
+        if (!queueCoordinator.isMyWaveQueue()) return false
+        if (AndroidListenTogetherManager.isGuestPlaybackLocked || AndroidDeviceConnect.manager.remote.isActive) return false
+        val queueNow = player.songQueue.value
+        val idxNow = player.currentMediaItemIndex.value
+        val playedIds =
+            if (idxNow in queueNow.indices) {
+                queueNow.take(idxNow + 1).mapTo(HashSet()) { it.id }
+            } else {
+                HashSet()
+            }
+        excludeSongId?.takeIf { it.isNotBlank() }?.let { playedIds.add(it) }
+
+        val offlineSongs =
+            withContext(Dispatchers.IO) {
+                val primary =
+                    AiWaveEngine.sharedInstance?.buildOfflineWaveSongs(excludeIds = playedIds, limit = 16)
+                        ?: CustomMediaCacheManager.getOfflineCachedSongs(excludeIds = playedIds, limit = 16)
+                if (primary.isNotEmpty()) {
+                    primary
+                } else {
+                    val minimalExclude = setOfNotNull(excludeSongId?.takeIf { it.isNotBlank() })
+                    AiWaveEngine.sharedInstance?.buildOfflineWaveSongs(excludeIds = minimalExclude, limit = 16)
+                        ?: CustomMediaCacheManager.getOfflineCachedSongs(excludeIds = minimalExclude, limit = 16)
+                }
+            }
+        if (offlineSongs.isEmpty()) return false
+        val switched = queueCoordinator.insertOfflineFallbackAndAdvance(offlineSongs)
+        if (switched) {
+            MascotEventPhrases.emit(MascotEventType.OFFLINE_WAVE_FALLBACK)
+        }
+        return switched
     }
 
     internal fun restoreSavedWaveSession(): Boolean = queueCoordinator.restoreSavedWaveSession()
@@ -1221,6 +1264,7 @@ class MusicService :
                 if (network.connected) {
                     if (!isFirst) {
                         player.invalidateActiveStreamForNetworkChange()
+                        queueCoordinator.refreshWaveTailAfterNetworkRestored()
                     }
                     val sender = offlineScrobbleSender
                     if (sender != null && LastFmOfflineBuffer.pendingCount() > 0 && offlineScrobbleFlushJob?.isActive != true) {
@@ -1698,6 +1742,17 @@ class MusicService :
         }
 
         val networkFailure = PlaybackNetworkRecovery.handles(failure, failureCategory)
+        val isWaveNetworkDrop =
+            queueCoordinator.isMyWaveQueue() &&
+                (
+                    failure.stage == "buffering_watchdog_offline" ||
+                        !PlaybackNetworkStateStore.current.connected ||
+                        networkFailure ||
+                        failureCategory == PlaybackFailureCategory.TIMEOUT
+                )
+        if (isWaveNetworkDrop && player.wantsPlayback) {
+            if (fallbackToOfflineCacheInWave(videoId)) return
+        }
         if (networkFailure) {
             val recovered =
                 PlaybackNetworkRecovery.recover(
@@ -1801,6 +1856,12 @@ class MusicService :
                     ),
                 error = lastFailure,
             )
+            if (queueCoordinator.isMyWaveQueue() &&
+                player.wantsPlayback &&
+                (networkFailure || failureCategory == PlaybackFailureCategory.TIMEOUT || !PlaybackNetworkStateStore.current.connected)
+            ) {
+                if (fallbackToOfflineCacheInWave(videoId)) return
+            }
             if (networkFailure) player.pause()
             player.finishInterruptedPlayback(failedPlaybackInstanceId, player.getRealtimePositionMs())
             streamRecoveryBudget = null
@@ -2236,10 +2297,17 @@ class MusicService :
                     !hasFallbackLocal
                 ) {
                     skipUnavailableOfflineSong(sessionId, request)
-                } else {
+                } else if (!fallbackToOfflineCacheInWave(playbackSong.id)) {
                     player.pause()
                 }
                 return false
+            }
+            val startFailCategory = PlaybackFailureClassifier.fromThrowable(playbackFailure)
+            if (queueCoordinator.isMyWaveQueue() &&
+                player.wantsPlayback &&
+                (startFailCategory == PlaybackFailureCategory.NETWORK || startFailCategory == PlaybackFailureCategory.TIMEOUT)
+            ) {
+                if (fallbackToOfflineCacheInWave(playbackSong.id)) return false
             }
             playbackFailure?.let { error ->
                 PlaybackErrorReporter.report(
@@ -2323,6 +2391,8 @@ class MusicService :
         if (!isCurrentQueueRequest(sessionId, request)) return
         if (next != null && !AndroidListenTogetherManager.isGuestPlaybackLocked && !AndroidDeviceConnect.manager.remote.isActive) {
             player.skipToQueueItem(next, resumePlayback = player.wantsPlayback)
+        } else if (queueCoordinator.isMyWaveQueue() && fallbackToOfflineCacheInWave(request.song.id)) {
+            return
         } else {
             player.pause()
         }

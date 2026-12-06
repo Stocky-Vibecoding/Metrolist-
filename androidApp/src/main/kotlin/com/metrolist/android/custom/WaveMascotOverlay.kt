@@ -148,6 +148,7 @@ import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.state.GlobalYouTubeRepository
 import com.metrolist.shared.state.SongLikeState
+import com.metrolist.shared.youtube.playback.PlaybackNetworkStateStore
 import com.metrolist.shared.ui.components.images.AsyncImage
 import com.metrolist.shared.ui.icons.MetrolistIcons
 import kotlinx.coroutines.CancellationException
@@ -1124,13 +1125,41 @@ fun WaveHomeScreen(
         val startSongId = currentSong?.id
         val startQueueTitle = conn.queueTitle.value
         val excludeCurrent = setOfNotNull(startSongId)
+        val keepCurrentPlaying = currentSong != null && isPlaying
         MascotEventPhrases.emitLateNightIfApplicable()
 
-        // Подкидываем 1–2 подходящих трека под новые фильтры мгновенно, чтобы музыка
-        // начинала играть сразу, пока Gemini собирает полную пачку
+        if (!PlaybackNetworkStateStore.current.connected) {
+            waveGenJob?.cancel()
+            val offlineSongs = aiWaveEngine.buildOfflineWaveSongs(excludeIds = excludeCurrent, limit = 24)
+            if (offlineSongs.isEmpty()) {
+                Toast.makeText(context, "Нет интернета — локальный кэш волны пуст", Toast.LENGTH_SHORT).show()
+                return
+            }
+            if (keepCurrentPlaying) {
+                conn.replaceUpcomingWaveQueue(offlineSongs, promoteWaveTitle = true)
+                conn.markWaveOfflineFallback(true)
+            } else {
+                conn.playQueue(
+                    songs = offlineSongs,
+                    queueTitle = "Моя волна",
+                    finite = false,
+                    forceStartPlaying = true,
+                )
+                conn.markWaveOfflineFallback(true)
+            }
+            MascotEventPhrases.emit(MascotEventType.OFFLINE_WAVE_FALLBACK)
+            return
+        }
+
+        // Если трек уже играет — не обрываем его: даём спокойно доиграть, а следующий трек сразу будет с новой волны.
+        // Если плеер на паузе/пустой — подкидываем 1–2 подходящих трека мгновенно.
         val instantSeed = aiWaveEngine.buildFilterMatchedStarter(excludeIds = excludeCurrent, limit = 2)
         val hasInstantSeed = instantSeed.isNotEmpty()
-        if (hasInstantSeed) {
+        if (keepCurrentPlaying) {
+            if (hasInstantSeed) {
+                conn.replaceUpcomingWaveQueue(instantSeed, promoteWaveTitle = true)
+            }
+        } else if (hasInstantSeed) {
             conn.playQueue(
                 songs = instantSeed,
                 queueTitle = "Моя волна",
@@ -1138,27 +1167,36 @@ fun WaveHomeScreen(
                 forceStartPlaying = true,
             )
         }
-        val effectiveExclude = excludeCurrent + instantSeed.mapTo(HashSet()) { it.id }
+        val effectiveExclude =
+            if (keepCurrentPlaying) {
+                excludeCurrent
+            } else {
+                excludeCurrent + instantSeed.mapTo(HashSet()) { it.id }
+            }
 
         fun canApplyWaveToPlayer(): Boolean {
             val activeTitle = conn.queueTitle.value
             val activeSongId = conn.currentSong.value?.id
             val stillOnStartTrack = activeTitle == startQueueTitle && activeSongId == startSongId
-            val alreadyInWave = activeTitle == "Моя волна"
+            val alreadyInWave = activeTitle?.startsWith("Моя волна") == true
             return stillOnStartTrack || alreadyInWave
         }
 
         waveGenJob?.cancel()
         waveGenJob =
             scope.launch {
-                var earlyStarted = hasInstantSeed
+                var earlyStarted = hasInstantSeed || keepCurrentPlaying
                 aiWaveEngine
                     .generateWaveSongs(
-                        backgroundLabel = hasInstantSeed,
+                        backgroundLabel = hasInstantSeed || keepCurrentPlaying,
                         excludeIds = effectiveExclude,
                         onEarlyBatchReady = { early ->
-                            if (hasInstantSeed) {
-                                if (conn.queueTitle.value == "Моя волна") {
+                            if (keepCurrentPlaying) {
+                                if (canApplyWaveToPlayer()) {
+                                    conn.replaceUpcomingWaveQueue(early, promoteWaveTitle = true)
+                                }
+                            } else if (hasInstantSeed) {
+                                if (conn.queueTitle.value?.startsWith("Моя волна") == true) {
                                     conn.replaceUpcomingWaveQueue(early)
                                 }
                             } else if (canApplyWaveToPlayer()) {
@@ -1172,9 +1210,16 @@ fun WaveHomeScreen(
                             }
                         },
                     ).onSuccess { fresh ->
-                        if (earlyStarted) {
-                            if (conn.queueTitle.value == "Моя волна") {
+                        val isOfflineNow = !PlaybackNetworkStateStore.current.connected
+                        if (keepCurrentPlaying) {
+                            if (canApplyWaveToPlayer()) {
+                                conn.replaceUpcomingWaveQueue(fresh, promoteWaveTitle = true)
+                                if (isOfflineNow) conn.markWaveOfflineFallback(true)
+                            }
+                        } else if (earlyStarted) {
+                            if (conn.queueTitle.value?.startsWith("Моя волна") == true) {
                                 conn.replaceUpcomingWaveQueue(fresh)
+                                if (isOfflineNow) conn.markWaveOfflineFallback(true)
                             }
                         } else if (canApplyWaveToPlayer()) {
                             conn.playQueue(
@@ -1183,10 +1228,23 @@ fun WaveHomeScreen(
                                 finite = false,
                                 forceStartPlaying = true,
                             )
+                            if (isOfflineNow) conn.markWaveOfflineFallback(true)
                         }
                     }.onFailure { err ->
                         if (!earlyStarted && canApplyWaveToPlayer()) {
-                            Toast.makeText(context, err.message ?: "Не удалось обновить волну", Toast.LENGTH_SHORT).show()
+                            val offlineFallback = aiWaveEngine.buildOfflineWaveSongs(excludeIds = excludeCurrent, limit = 20)
+                            if (offlineFallback.isNotEmpty()) {
+                                conn.playQueue(
+                                    songs = offlineFallback,
+                                    queueTitle = "Моя волна",
+                                    finite = false,
+                                    forceStartPlaying = true,
+                                )
+                                conn.markWaveOfflineFallback(true)
+                                MascotEventPhrases.emit(MascotEventType.OFFLINE_WAVE_FALLBACK)
+                            } else {
+                                Toast.makeText(context, err.message ?: "Не удалось обновить волну", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     }
             }
@@ -1260,6 +1318,22 @@ fun WaveHomeScreen(
             return
         }
         val excludeCurrent = setOfNotNull(currentSong?.id)
+        if (!PlaybackNetworkStateStore.current.connected) {
+            val offlineSongs = aiWaveEngine.buildOfflineWaveSongs(excludeIds = excludeCurrent, limit = 24)
+            if (offlineSongs.isNotEmpty()) {
+                conn.playQueue(
+                    songs = offlineSongs,
+                    queueTitle = "Моя волна",
+                    finite = false,
+                    forceStartPlaying = true,
+                )
+                conn.markWaveOfflineFallback(true)
+                MascotEventPhrases.emit(MascotEventType.OFFLINE_WAVE_FALLBACK)
+            } else {
+                Toast.makeText(context, "Нет интернета — сначала кэшируй или прогрей волну", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
         val starter = aiWaveEngine.buildInstantStarterDetailed(excludeIds = excludeCurrent, limit = 40)
         if (starter.songs.isEmpty()) {
             regenerateWave()
@@ -3003,7 +3077,7 @@ fun CustomEngineSettingsContent(
                             val restoredCount =
                                 withContext(Dispatchers.IO) {
                                     var ok = 0
-                                    for (entry in toRestore) {
+                                    for (entry in toRestore.asReversed()) {
                                         val found =
                                             try {
                                                 val q = listOf(entry.artist, entry.title).filter { it.isNotBlank() }.joinToString(" ")

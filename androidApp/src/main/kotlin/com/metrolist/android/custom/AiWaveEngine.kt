@@ -8,6 +8,7 @@ import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.state.GlobalYouTube
 import com.metrolist.shared.state.GlobalYouTubeRepository
 import com.metrolist.shared.state.SongLikeState
+import com.metrolist.shared.youtube.playback.PlaybackNetworkStateStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -114,11 +115,107 @@ class AiWaveEngine(
      * - `true`: реальная сохранённая очередь волны (`lastWaveTracks`)
      * - `false`: аварийный фолбэк из локального кэша 4 ГБ или лайков (хвост нужно сразу обновить свежей волной)
      */
+    private fun orderedLikedSongsByRecency(): List<SongItem> {
+        val raw = SongLikeState.likedSongs
+        val recency = SongLikeState.likedSongRecency
+        if (recency.isEmpty()) return raw
+        val positions = recency.withIndex().associate { it.value to it.index }
+        return raw.sortedBy { positions[it.id] ?: Int.MAX_VALUE }
+    }
+
+    /**
+     * Подбирает рабочую офлайн-волну из локального кэша (3 ГБ кэш волны + 1 ГБ защищённые лайки).
+     * Сначала учитывает текущий вайб/язык, но при нехватке мягко добирает из всего локального кэша,
+     * чтобы в деревне или при обрыве связи волна никогда не молчала.
+     */
+    fun buildOfflineWaveSongs(
+        excludeIds: Set<String> = emptySet(),
+        limit: Int = DEFAULT_WAVE_BATCH_SIZE,
+        relaxFiltersIfEmpty: Boolean = true,
+    ): List<SongItem> {
+        val cfg = configStore.current
+        val rawPool =
+            CustomMediaCacheManager.getOfflineCachedSongs(
+                preferredVibe = currentVibeTag(cfg),
+                preferredArtists = configStore.getLocalTopArtists(15).toSet(),
+                excludeIds = excludeIds,
+                limit = (limit * 3).coerceAtLeast(36),
+            )
+        val feedbackClean =
+            filterSongsByFeedback(
+                rawPool,
+                respectSessionSkips = true,
+                respectPlayedCooldown = false,
+            ).distinctBy { it.id }
+
+        val langMatched =
+            feedbackClean.filter { song ->
+                val art = song.artists.joinToString(", ") { it.name }.trim()
+                WaveQualityValidator.matchesLanguageFilter(art, song.title, cfg.waveLanguage)
+            }
+
+        val combined = LinkedHashMap<String, SongItem>()
+        langMatched.forEach { combined[it.id] = withFallbackCover(it) }
+        if (relaxFiltersIfEmpty && combined.size < limit) {
+            feedbackClean.forEach { song ->
+                if (combined.size < limit) {
+                    combined.putIfAbsent(song.id, withFallbackCover(song))
+                }
+            }
+        }
+        if (relaxFiltersIfEmpty && combined.isEmpty() && rawPool.isNotEmpty()) {
+            rawPool.take(limit).forEach { song ->
+                combined.putIfAbsent(song.id, withFallbackCover(song))
+            }
+        }
+        if (relaxFiltersIfEmpty && combined.isEmpty() && excludeIds.isNotEmpty()) {
+            val recycled =
+                CustomMediaCacheManager.getOfflineCachedSongs(
+                    preferredVibe = currentVibeTag(cfg),
+                    preferredArtists = configStore.getLocalTopArtists(15).toSet(),
+                    excludeIds = emptySet(),
+                    limit = limit,
+                )
+            recycled.forEach { song ->
+                combined.putIfAbsent(song.id, withFallbackCover(song))
+            }
+        }
+        return combined.values.take(limit)
+    }
+
     fun buildInstantStarterDetailed(
         excludeIds: Set<String> = emptySet(),
         limit: Int = 12,
     ): InstantWaveStarter {
         val cfg = configStore.current
+        val isOnline = PlaybackNetworkStateStore.current.connected
+
+        if (!isOnline) {
+            val savedWaveOffline =
+                filterSongsByFeedback(
+                    cfg.lastWaveTracks.mapNotNull { it.toStarterSongItem() },
+                    respectSessionSkips = true,
+                    respectPlayedCooldown = false,
+                ).filter {
+                    it.id.isNotBlank() &&
+                        it.id !in excludeIds &&
+                        (CustomMediaCacheManager.hasLocalFileFast(it.id) || CustomMediaCacheManager.hasLocalFile(it.id))
+                }.distinctBy { it.id }
+
+            val offlinePool =
+                buildOfflineWaveSongs(
+                    excludeIds = excludeIds + savedWaveOffline.mapTo(HashSet()) { it.id },
+                    limit = limit,
+                )
+            val combinedOffline = (savedWaveOffline + offlinePool).distinctBy { it.id }
+            if (combinedOffline.isNotEmpty()) {
+                return InstantWaveStarter(
+                    songs = combinedOffline.take(limit),
+                    isFromSavedWave = false,
+                )
+            }
+        }
+
         val savedWave =
             filterSongsByFeedback(
                 cfg.lastWaveTracks.mapNotNull { it.toStarterSongItem() },
@@ -127,25 +224,14 @@ class AiWaveEngine(
             ).filter { it.id.isNotBlank() && it.id !in excludeIds }
                 .distinctBy { it.id }
 
-        if (savedWave.isNotEmpty()) {
+        if (savedWave.isNotEmpty() && isOnline) {
             return InstantWaveStarter(
                 songs = savedWave.take(limit),
                 isFromSavedWave = true,
             )
         }
 
-        val offlinePool =
-            filterSongsByFeedback(
-                CustomMediaCacheManager.getOfflineCachedSongs(
-                    preferredVibe = currentVibeTag(cfg),
-                    preferredArtists = configStore.getLocalTopArtists(15).toSet(),
-                    excludeIds = excludeIds,
-                    limit = limit * 2,
-                ),
-                respectSessionSkips = true,
-                respectPlayedCooldown = false,
-            ).distinctBy { it.id }
-
+        val offlinePool = buildOfflineWaveSongs(excludeIds = excludeIds, limit = limit)
         if (offlinePool.isNotEmpty()) {
             return InstantWaveStarter(
                 songs = offlinePool.take(limit),
@@ -155,9 +241,7 @@ class AiWaveEngine(
 
         val recentLikedPool =
             filterSongsByFeedback(
-                SongLikeState.likedSongs
-                    .sortedByDescending { it.libraryAddedAt ?: 0L }
-                    .take(24) +
+                orderedLikedSongsByRecency().take(24) +
                     cfg.likedTracksBackup.take(24).mapNotNull { it.toStarterSongItem() },
                 respectSessionSkips = true,
                 respectPlayedCooldown = false,
@@ -501,8 +585,24 @@ class AiWaveEngine(
             }
             try {
                 val cfg = configStore.current
-                val profile = collectStructuredTasteProfile(cfg)
                 val targetCount = count.coerceIn(MIN_WAVE_BATCH_SIZE, MAX_WAVE_BATCH_SIZE)
+                if (!PlaybackNetworkStateStore.current.connected) {
+                    val offlineSongs = buildOfflineWaveSongs(excludeIds = excludeIds, limit = targetCount)
+                    if (offlineSongs.isNotEmpty()) {
+                        if (!backgroundLabel) {
+                            MascotEventPhrases.emit(MascotEventType.OFFLINE_WAVE_FALLBACK)
+                        }
+                        return@withLock Result.success(offlineSongs)
+                    }
+                    val err = IllegalStateException("Нет интернета и локальный кэш волны пуст")
+                    if (!backgroundLabel) {
+                        _statusText.value = err.message
+                        keepErrorStatus = true
+                    }
+                    return@withLock Result.failure(err)
+                }
+
+                val profile = collectStructuredTasteProfile(cfg)
                 val effectiveEra = if (seedSong == null) cfg.waveEra else WaveEra.ANY
                 val wantsStrictFresh = effectiveEra == WaveEra.FRESH
                 val wantsStrictModern = effectiveEra == WaveEra.MODERN
@@ -556,14 +656,21 @@ class AiWaveEngine(
 
                 val (geminiResult, liveFreshResult) =
                     coroutineScope {
+                        val geminiTimeoutMs =
+                            if (CustomMediaCacheManager.isNetworkUnstable()) 5_500L else 14_000L
                         val geminiTask =
                             async {
                                 if (cfg.geminiApiKey.isNotBlank()) {
-                                    geminiClient.generateTrackList(
-                                        prompt = prompt,
-                                        count = requestCount,
-                                        includeFreshTag = includeFreshTag,
-                                    )
+                                    withTimeoutOrNull(geminiTimeoutMs) {
+                                        geminiClient.generateTrackList(
+                                            prompt = prompt,
+                                            count = requestCount,
+                                            includeFreshTag = includeFreshTag,
+                                        )
+                                    } ?: run {
+                                        CustomMediaCacheManager.recordNetworkFailure()
+                                        Result.failure(IllegalStateException("Слабый интернет — переключаюсь на кэш"))
+                                    }
                                 } else {
                                     Result.failure(IllegalStateException("Gemini API ключ не указан"))
                                 }
@@ -747,31 +854,34 @@ class AiWaveEngine(
                         },
                     )
 
+                var usedOfflineFallback = false
                 val finalSongs =
                     when {
                         resolvedOnline.isNotEmpty() -> resolvedOnline
                         else -> {
+                            val canTryLastFm =
+                                PlaybackNetworkStateStore.current.connected &&
+                                    !CustomMediaCacheManager.isNetworkUnstable()
                             val lastFmSongs =
-                                generateLastFmFallbackSongs(
-                                    cfg = cfg,
-                                    seedSong = seedSong,
-                                    profile = profile,
-                                    excludeIds = excludeIds,
-                                    limit = targetCount,
-                                )
+                                if (canTryLastFm) {
+                                    withTimeoutOrNull(5_000L) {
+                                        generateLastFmFallbackSongs(
+                                            cfg = cfg,
+                                            seedSong = seedSong,
+                                            profile = profile,
+                                            excludeIds = excludeIds,
+                                            limit = targetCount,
+                                        )
+                                    }.orEmpty()
+                                } else {
+                                    emptyList()
+                                }
                             if (lastFmSongs.isNotEmpty()) {
                                 lastFmSongs
                             } else {
-                                val offlineSongs =
-                                    CustomMediaCacheManager
-                                        .getOfflineCachedSongs(
-                                            preferredVibe = currentVibeTag(cfg),
-                                            preferredArtists = profile.topArtists.toSet(),
-                                            excludeIds = excludeIds,
-                                            limit = targetCount,
-                                        ).let { filterSongsByFeedback(it, respectSessionSkips = true, respectPlayedCooldown = false) }
-                                        .map(::withFallbackCover)
+                                val offlineSongs = buildOfflineWaveSongs(excludeIds = excludeIds, limit = targetCount)
                                 if (offlineSongs.isNotEmpty()) {
+                                    usedOfflineFallback = true
                                     MascotEventPhrases.emit(MascotEventType.OFFLINE_WAVE_FALLBACK)
                                 }
                                 offlineSongs
@@ -792,7 +902,7 @@ class AiWaveEngine(
                     markAutoPivotTriggered(emitAutoEvent = !isManualPivot)
                 }
 
-                if (seedSong == null) {
+                if (seedSong == null && !usedOfflineFallback) {
                     val savedWave =
                         finalSongs.map { song ->
                             LikedTrackBackup(
@@ -805,10 +915,12 @@ class AiWaveEngine(
                     configStore.saveLastWaveTracks(savedWave)
                 }
 
-                CustomMediaCacheManager.preloadUpcomingTracks(
-                    songs = finalSongs,
-                    vibeTag = currentVibeTag(cfg),
-                )
+                if (!usedOfflineFallback && PlaybackNetworkStateStore.current.connected) {
+                    CustomMediaCacheManager.preloadUpcomingTracks(
+                        songs = finalSongs,
+                        vibeTag = currentVibeTag(cfg),
+                    )
+                }
 
                 Result.success(finalSongs)
             } finally {
@@ -1956,9 +2068,7 @@ class AiWaveEngine(
                 artistDisplayNames.putIfAbsent(norm, stat.displayName)
             }
 
-            val recentLocalLikes =
-                SongLikeState.likedSongs
-                    .sortedByDescending { it.libraryAddedAt ?: 0L }
+            val recentLocalLikes = orderedLikedSongsByRecency()
             recentLocalLikes.take(12).forEach { song ->
                 val art = song.artists.joinToString(", ") { it.name }.trim()
                 addCore(art, song.title, artistWeight = 5.0)

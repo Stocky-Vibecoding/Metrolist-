@@ -377,13 +377,20 @@ fun LibraryContent(
             }
         }
 
+    val likedRecency = SongLikeState.likedSongRecency
     val likedHeroSongs =
-        remember(rawLikedSongs, contentFilterVersion) {
-            BlockedContent
-                .filterSongs(rawLikedSongs)
-                .filterNot { it.isPodcast || it.isUnavailable }
-                .distinctBy { it.id }
-                .sortedByDescending { it.libraryAddedAt ?: 0L }
+        remember(rawLikedSongs, likedRecency, contentFilterVersion) {
+            val filtered =
+                BlockedContent
+                    .filterSongs(rawLikedSongs)
+                    .filterNot { it.isPodcast || it.isUnavailable }
+                    .distinctBy { it.id }
+            if (likedRecency.isNotEmpty()) {
+                val positions = likedRecency.withIndex().associate { it.value to it.index }
+                filtered.sortedBy { positions[it.id] ?: Int.MAX_VALUE }
+            } else {
+                filtered
+            }
         }
     val topPreviewSongs =
         remember(CustomLibraryPreviewBridge.topSongs, contentFilterVersion) {
