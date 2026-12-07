@@ -50,6 +50,139 @@ class YandexMusicProvider(
 ) {
     private val statusCheckMutex = Mutex()
     private val releaseInfoCache = ConcurrentHashMap<String, Pair<Int?, Long?>>()
+    private val artistIdCache = ConcurrentHashMap<String, String>()
+    private val artistGraphCache = ConcurrentHashMap<String, Pair<List<String>, List<AiTrackSuggestion>>>()
+
+    /** Похожие артисты из графа Яндекс.Музыки (/artists/{id}/brief-info) — идеально для РУ-сцены. */
+    suspend fun fetchSimilarArtists(
+        artistName: String,
+        limit: Int = 6,
+    ): List<String> = fetchArtistBriefGraph(artistName).first.take(limit)
+
+    /** Популярные треки артиста из Яндекс.Музыки — для фолбэк-волны без Last.fm. */
+    suspend fun fetchArtistTopTracks(
+        artistName: String,
+        limit: Int = 6,
+    ): List<AiTrackSuggestion> = fetchArtistBriefGraph(artistName).second.take(limit)
+
+    private suspend fun fetchArtistBriefGraph(artistName: String): Pair<List<String>, List<AiTrackSuggestion>> {
+        val clean = TrackMatcher.cleanSearchTerm(artistName).trim()
+        if (clean.length < 2) return emptyList<String>() to emptyList()
+        val cacheKey = clean.lowercase()
+        artistGraphCache[cacheKey]?.let { return it }
+
+        val token = sanitizeToken(configStore.current.yandexToken)
+        val headers =
+            if (token.isNotBlank()) {
+                authHeaders(token)
+            } else {
+                mapOf("User-Agent" to CLIENT_USER_AGENT, "Accept-Language" to "ru")
+            }
+        val artistId = lookupArtistId(clean, headers) ?: return emptyList<String>() to emptyList()
+        val fetched =
+            try {
+                val resp = CustomHttp.get("$API_BASE/artists/$artistId/brief-info", headers = headers, timeoutMs = 4_000)
+                if (!resp.isSuccess) {
+                    emptyList<String>() to emptyList()
+                } else {
+                    val result = JSONObject(resp.body).optJSONObject("result")
+                    val simArr = result?.optJSONArray("similarArtists")
+                    val similar =
+                        buildList {
+                            if (simArr != null) {
+                                for (i in 0 until minOf(simArr.length(), 14)) {
+                                    val name = simArr.optJSONObject(i)?.optString("name")?.trim().orEmpty()
+                                    if (name.length >= 2 && !name.equals(clean, ignoreCase = true)) {
+                                        add(name)
+                                    }
+                                }
+                            }
+                        }.distinctBy { it.lowercase() }
+
+                    val tracksArr = result?.optJSONArray("popularTracks")
+                    val tracks =
+                        buildList {
+                            if (tracksArr != null) {
+                                for (i in 0 until minOf(tracksArr.length(), 12)) {
+                                    val item = tracksArr.optJSONObject(i) ?: continue
+                                    if (!item.optBoolean("available", true)) continue
+                                    val title = item.optString("title").trim()
+                                    if (title.isBlank()) continue
+                                    val artistsArray = item.optJSONArray("artists")
+                                    val art =
+                                        buildList {
+                                            if (artistsArray != null) {
+                                                for (j in 0 until artistsArray.length()) {
+                                                    artistsArray.optJSONObject(j)?.optString("name")?.takeIf { it.isNotBlank() }?.let(::add)
+                                                }
+                                            }
+                                        }.joinToString(", ").ifBlank { clean }
+                                    add(AiTrackSuggestion(artist = art, title = title))
+                                }
+                            }
+                        }
+                    similar to tracks
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList<String>() to emptyList()
+            }
+        if (fetched.first.isNotEmpty() || fetched.second.isNotEmpty()) {
+            if (artistGraphCache.size > 300) artistGraphCache.clear()
+            artistGraphCache[cacheKey] = fetched
+        }
+        return fetched
+    }
+
+    private suspend fun lookupArtistId(
+        cleanArtist: String,
+        headers: Map<String, String>,
+    ): String? {
+        val cacheKey = cleanArtist.lowercase()
+        artistIdCache[cacheKey]?.let { return it }
+        return try {
+            val url = "$API_BASE/search?type=artist&text=${CustomHttp.urlEncode(cleanArtist)}&page=0&nocorrect=false"
+            val resp = CustomHttp.get(url, headers = headers, timeoutMs = 3_500)
+            if (!resp.isSuccess) return null
+            val results =
+                JSONObject(resp.body)
+                    .optJSONObject("result")
+                    ?.optJSONObject("artists")
+                    ?.optJSONArray("results")
+                    ?: return null
+            val targetNorm = TrackMatcher.normalize(cleanArtist)
+            var bestId: String? = null
+            var bestScore = -1
+            for (i in 0 until minOf(results.length(), 6)) {
+                val obj = results.optJSONObject(i) ?: continue
+                val id = obj.optString("id").trim()
+                val name = obj.optString("name").trim()
+                if (id.isBlank() || name.isBlank()) continue
+                val norm = TrackMatcher.normalize(name)
+                val score =
+                    when {
+                        norm == targetNorm -> 100
+                        norm.contains(targetNorm) || targetNorm.contains(norm) -> 60
+                        i == 0 -> 20
+                        else -> 0
+                    }
+                if (score > bestScore) {
+                    bestScore = score
+                    bestId = id
+                }
+            }
+            if (!bestId.isNullOrBlank()) {
+                if (artistIdCache.size > 400) artistIdCache.clear()
+                artistIdCache[cacheKey] = bestId
+            }
+            bestId
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     suspend fun checkPlusStatus(
         token: String = configStore.current.yandexToken,
