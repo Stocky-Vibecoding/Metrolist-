@@ -128,6 +128,143 @@ private data class DeezerCandidate(
 class DeezerReferenceClient {
     private val cache = ConcurrentHashMap<String, TrackReference>()
     private val releaseDateCache = ConcurrentHashMap<String, Long>()
+    private val artistIdCache = ConcurrentHashMap<String, String>()
+    private val relatedArtistsCache = ConcurrentHashMap<String, List<String>>()
+    private val artistTopTracksCache = ConcurrentHashMap<String, List<AiTrackSuggestion>>()
+
+    /** Похожие артисты через бесплатный Deezer API (/artist/{id}/related) — замена Last.fm graph. */
+    suspend fun fetchRelatedArtists(
+        artistName: String,
+        limit: Int = 6,
+    ): List<String> =
+        withContext(Dispatchers.IO) {
+            val clean = TrackMatcher.cleanSearchTerm(artistName).trim()
+            if (clean.length < 2) return@withContext emptyList()
+            val cacheKey = clean.lowercase()
+            relatedArtistsCache[cacheKey]?.let { return@withContext it.take(limit) }
+
+            val artistId = lookupArtistId(clean) ?: return@withContext emptyList()
+            val fetched =
+                try {
+                    val safeLimit = limit.coerceIn(1, 15)
+                    val resp = CustomHttp.get("${apiBaseUrl()}/artist/$artistId/related?limit=$safeLimit", timeoutMs = 4_000)
+                    if (!resp.isSuccess) {
+                        emptyList()
+                    } else {
+                        val data = JSONObject(resp.body).optJSONArray("data")
+                        if (data == null) {
+                            emptyList()
+                        } else {
+                            buildList {
+                                for (i in 0 until data.length()) {
+                                    val name = data.optJSONObject(i)?.optString("name")?.trim().orEmpty()
+                                    if (name.length >= 2 && !name.equals(clean, ignoreCase = true)) {
+                                        add(name)
+                                    }
+                                }
+                            }.distinctBy { it.lowercase() }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            if (fetched.isNotEmpty()) {
+                if (relatedArtistsCache.size > 400) relatedArtistsCache.clear()
+                relatedArtistsCache[cacheKey] = fetched
+            }
+            fetched.take(limit)
+        }
+
+    /** Топ-треки артиста через бесплатный Deezer API (/artist/{id}/top) — для фолбэк-волны без Last.fm. */
+    suspend fun fetchArtistTopTracks(
+        artistName: String,
+        limit: Int = 6,
+    ): List<AiTrackSuggestion> =
+        withContext(Dispatchers.IO) {
+            val clean = TrackMatcher.cleanSearchTerm(artistName).trim()
+            if (clean.length < 2) return@withContext emptyList()
+            val cacheKey = clean.lowercase()
+            artistTopTracksCache[cacheKey]?.let { return@withContext it.take(limit) }
+
+            val artistId = lookupArtistId(clean) ?: return@withContext emptyList()
+            val fetched =
+                try {
+                    val safeLimit = limit.coerceIn(1, 15)
+                    val resp = CustomHttp.get("${apiBaseUrl()}/artist/$artistId/top?limit=$safeLimit", timeoutMs = 4_000)
+                    if (!resp.isSuccess) {
+                        emptyList()
+                    } else {
+                        val data = JSONObject(resp.body).optJSONArray("data")
+                        if (data == null) {
+                            emptyList()
+                        } else {
+                            buildList {
+                                for (i in 0 until data.length()) {
+                                    val item = data.optJSONObject(i) ?: continue
+                                    val title = item.optString("title").trim()
+                                    val art = item.optJSONObject("artist")?.optString("name")?.trim().orEmpty().ifBlank { clean }
+                                    if (title.isNotBlank() && art.isNotBlank()) {
+                                        add(AiTrackSuggestion(artist = art, title = title))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            if (fetched.isNotEmpty()) {
+                if (artistTopTracksCache.size > 400) artistTopTracksCache.clear()
+                artistTopTracksCache[cacheKey] = fetched
+            }
+            fetched.take(limit)
+        }
+
+    private suspend fun lookupArtistId(cleanArtist: String): String? {
+        val cacheKey = cleanArtist.lowercase()
+        artistIdCache[cacheKey]?.let { return it }
+        return try {
+            val url = "${apiBaseUrl()}/search/artist?q=${CustomHttp.urlEncode(cleanArtist)}&limit=5"
+            val resp = CustomHttp.get(url, timeoutMs = 3_500)
+            if (!resp.isSuccess) return null
+            val data = JSONObject(resp.body).optJSONArray("data") ?: return null
+            val targetNorm = TrackMatcher.normalize(cleanArtist)
+            var bestId: String? = null
+            var bestScore = -1
+            for (i in 0 until data.length()) {
+                val obj = data.optJSONObject(i) ?: continue
+                val id = obj.optString("id").trim()
+                val name = obj.optString("name").trim()
+                if (id.isBlank() || name.isBlank()) continue
+                val norm = TrackMatcher.normalize(name)
+                val fans = obj.optLong("nb_fan", 0L)
+                val score =
+                    when {
+                        norm == targetNorm -> 1000 + (fans.coerceAtMost(1_000_000L) / 10_000L).toInt()
+                        norm.contains(targetNorm) || targetNorm.contains(norm) -> 500 + (fans.coerceAtMost(1_000_000L) / 10_000L).toInt()
+                        i == 0 -> 100
+                        else -> 0
+                    }
+                if (score > bestScore) {
+                    bestScore = score
+                    bestId = id
+                }
+            }
+            if (!bestId.isNullOrBlank()) {
+                if (artistIdCache.size > 500) artistIdCache.clear()
+                artistIdCache[cacheKey] = bestId
+            }
+            bestId
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     suspend fun lookup(
         artist: String,
