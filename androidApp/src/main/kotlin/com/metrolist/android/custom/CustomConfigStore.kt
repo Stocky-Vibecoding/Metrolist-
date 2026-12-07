@@ -1,7 +1,6 @@
 package com.metrolist.android.custom
 
 import android.content.Context
-import com.metrolist.shared.api.lastfm.LastFM
 import com.metrolist.shared.ui.components.LocalProfileBridge
 import com.metrolist.shared.ui.screens.CustomHomeShelvesBridge
 import kotlinx.coroutines.CoroutineScope
