@@ -918,10 +918,10 @@ class CustomConfigStore(
         return runCatching { fromJson(JSONObject(raw)) }.getOrDefault(CustomAppConfig())
     }
 
-    fun applyRuntimeIntegrations(cfg: CustomAppConfig = _config.value) {
-        if (cfg.lastFmApiKey.isNotBlank() && cfg.lastFmSecret.isNotBlank()) {
-            LastFM.initialize(cfg.lastFmApiKey.trim(), cfg.lastFmSecret.trim())
-        }
+    fun applyRuntimeIntegrations(
+        @Suppress("UNUSED_PARAMETER") cfg: CustomAppConfig = _config.value,
+    ) {
+        // Last.fm API переведён на Pro — граф артистов работает на Deezer + Я.Музыке, скробблинг на ListenBrainz.
     }
 
     private fun toJson(
