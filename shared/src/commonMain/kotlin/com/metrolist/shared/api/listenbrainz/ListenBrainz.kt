@@ -7,16 +7,20 @@ import com.metrolist.shared.api.scrobbleStatusDisposition
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.request.header
+import io.ktor.client.request.parameter
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
+import io.ktor.http.encodeURLPathPart
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -26,9 +30,53 @@ data class ListenBrainzUser(
     val username: String,
 )
 
+@Serializable
+data class ListenBrainzRecentListen(
+    val artist: String,
+    val track: String,
+    val releaseName: String? = null,
+    val listenedAt: Long? = null,
+)
+
 object ListenBrainz {
     private const val API_ROOT = "https://api.listenbrainz.org/1"
     private val json = Json { ignoreUnknownKeys = true }
+
+    suspend fun getRecentListens(
+        httpClient: HttpClient,
+        username: String,
+        count: Int = 15,
+    ): Result<List<ListenBrainzRecentListen>> =
+        catchingApi {
+            val cleanUser = username.trim()
+            check(cleanUser.isNotBlank()) { "ListenBrainz username is empty" }
+            val safeCount = count.coerceIn(1, 50)
+            val response =
+                httpClient.get("$API_ROOT/user/${cleanUser.encodeURLPathPart()}/listens") {
+                    parameter("count", safeCount)
+                }
+            val body = parseResponse(response.status.value, response.bodyAsText(), response.headers[HttpHeaders.RetryAfter])
+            val listens = body["payload"]?.jsonObject?.get("listens")?.jsonArray ?: return@catchingApi emptyList()
+            buildList {
+                for (element in listens) {
+                    val obj = element.jsonObject
+                    val meta = obj["track_metadata"]?.jsonObject ?: continue
+                    val artist = meta["artist_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    val track = meta["track_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    if (artist.isBlank() || track.isBlank()) continue
+                    val release = meta["release_name"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                    val ts = obj["listened_at"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+                    add(
+                        ListenBrainzRecentListen(
+                            artist = artist,
+                            track = track,
+                            releaseName = release,
+                            listenedAt = ts,
+                        ),
+                    )
+                }
+            }
+        }
 
     suspend fun validateToken(
         httpClient: HttpClient,
