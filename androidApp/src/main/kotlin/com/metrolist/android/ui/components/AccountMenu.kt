@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -22,9 +21,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -37,10 +34,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.metrolist.android.BuildConfig
 import com.metrolist.android.custom.CustomConfigStore
-import com.metrolist.android.custom.LastFmLoginDialog
-import com.metrolist.shared.settings.Settings
+import com.metrolist.android.custom.LocalScrobbleHistory
+import com.metrolist.shared.state.SongLikeState
 import com.metrolist.shared.ui.icons.MetrolistIcons
-import com.metrolist.shared.ui.icons.MetrolistIconsBrand
 import com.metrolist.shared.ui.tv.RequestTvFocus
 import com.metrolist.shared.ui.tv.tvFocusHighlight
 import org.koin.compose.koinInject
@@ -48,32 +44,29 @@ import org.koin.compose.koinInject
 @Composable
 fun AccountMenu(
     onClose: () -> Unit,
-    onNavigateToLogin: () -> Unit,
-    onNavigateToTokenLogin: () -> Unit,
-    onNavigateToSwitchChannel: () -> Unit,
+    @Suppress("UNUSED_PARAMETER") onNavigateToLogin: () -> Unit,
+    @Suppress("UNUSED_PARAMETER") onNavigateToTokenLogin: () -> Unit,
+    @Suppress("UNUSED_PARAMETER") onNavigateToSwitchChannel: () -> Unit,
     onNavigateToHistory: (() -> Unit)? = null,
-    onNavigateToStatistics: () -> Unit,
-    onNavigateToIntegrations: () -> Unit,
+    @Suppress("UNUSED_PARAMETER") onNavigateToStatistics: () -> Unit,
+    @Suppress("UNUSED_PARAMETER") onNavigateToIntegrations: () -> Unit,
     onNavigateToSettings: () -> Unit,
-    onLogout: () -> Unit,
-    @Suppress("UNUSED_PARAMETER") onNavigateToLastFm: (() -> Unit)? = null,
+    @Suppress("UNUSED_PARAMETER") onLogout: () -> Unit,
 ) {
     val configStore: CustomConfigStore = koinInject()
     val cfg by configStore.config.collectAsState()
+    val likedIds by SongLikeState.likedSongIdsForDisplay.collectAsState(initial = SongLikeState.likedSongIds)
+    val scrobblesCount by LocalScrobbleHistory.countFlow.collectAsState()
     val initialFocusRequester = remember { FocusRequester() }
-    var showLastFmLogin by remember { mutableStateOf(false) }
     RequestTvFocus(initialFocusRequester)
 
-    val lastFmUsername = Settings.shared.lastFmUsername.ifBlank { cfg.lastFmUsername }.trim()
-    val isLastFmConnected = Settings.shared.lastFmSession.isNotBlank() || lastFmUsername.isNotBlank()
-
-    if (showLastFmLogin) {
-        LastFmLoginDialog(
-            configStore = configStore,
-            onDismiss = { showLastFmLogin = false },
-        )
-        return
-    }
+    val likesCount = maxOf(cfg.likedTracksBackup.size, likedIds.size)
+    val tgStatus =
+        when {
+            !cfg.telegramBackupEnabled -> null
+            cfg.telegramBotToken.isNotBlank() && cfg.telegramChatId.isNotBlank() -> "Telegram-бэкап активен"
+            else -> "Telegram-бэкап не настроен"
+        }
 
     Dialog(onDismissRequest = onClose) {
         Surface(
@@ -95,11 +88,14 @@ fun AccountMenu(
                             .clip(RoundedCornerShape(20.dp))
                             .focusRequester(initialFocusRequester)
                             .tvFocusHighlight(RoundedCornerShape(20.dp))
-                            .clickable { showLastFmLogin = true },
+                            .clickable {
+                                onClose()
+                                onNavigateToSettings()
+                            },
                 ) {
                     Column(
                         modifier = Modifier.fillMaxWidth().padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -114,7 +110,7 @@ fun AccountMenu(
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
-                                    imageVector = MetrolistIconsBrand.LastFm,
+                                    imageVector = MetrolistIcons.Outlined.Person,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.onPrimaryContainer,
                                     modifier = Modifier.size(26.dp),
@@ -122,7 +118,7 @@ fun AccountMenu(
                             }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = if (lastFmUsername.isNotBlank()) lastFmUsername else "Профиль Last.fm",
+                                    text = cfg.localAccountName.ifBlank { "Локальный профиль" },
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onSurface,
@@ -130,26 +126,21 @@ fun AccountMenu(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    text =
-                                        if (isLastFmConnected) {
-                                            "Last.fm подключён • скробблинг"
-                                        } else {
-                                            "Войди в Last.fm для синхронизации"
-                                        },
+                                    text = "Лайков: $likesCount • Скробблов: $scrobblesCount",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                            }
-                        }
-
-                        if (!isLastFmConnected) {
-                            Button(
-                                onClick = { showLastFmLogin = true },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text("Войти в Last.fm")
+                                if (tgStatus != null) {
+                                    Text(
+                                        text = tgStatus,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
                     }
@@ -168,7 +159,7 @@ fun AccountMenu(
 
                 AccountMenuActionRow(
                     icon = MetrolistIcons.Outlined.Settings,
-                    title = "Настройки",
+                    title = "Настройки и бэкап",
                     onClick = {
                         onClose()
                         onNavigateToSettings()

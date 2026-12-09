@@ -261,8 +261,6 @@ import com.metrolist.shared.generated.resources.devtools_title
 import com.metrolist.shared.generated.resources.downloads
 import com.metrolist.shared.generated.resources.filter_library
 import com.metrolist.shared.generated.resources.home
-import com.metrolist.shared.generated.resources.lastfm_session_expired_description
-import com.metrolist.shared.generated.resources.lastfm_session_expired_title
 import com.metrolist.shared.generated.resources.listen_together_guest_choice_message
 import com.metrolist.shared.generated.resources.listen_together_guest_choice_title
 import com.metrolist.shared.generated.resources.listen_together_guest_queue
@@ -283,7 +281,6 @@ import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.playback.LocalPlayerSession
 import com.metrolist.shared.playlistimport.PlaylistImportProgressCard
 import com.metrolist.shared.playlistimport.PlaylistImportStatusManager
-import com.metrolist.shared.scrobble.ScrobbleSessions
 import com.metrolist.shared.settings.BlockedContent
 import com.metrolist.shared.settings.MiniPlayerType
 import com.metrolist.shared.settings.Settings
@@ -557,29 +554,6 @@ fun MetrolistApp(
                 },
                 dismissButton = {
                     TextButton(onClick = YouTubeSessionState::dismissExpiredSessionNotice, shapes = ButtonDefaults.shapes()) {
-                        Text(stringResource(Res.string.action_not_now))
-                    }
-                },
-            )
-        }
-        PopupVisibility(visible = ScrobbleSessions.showLastFmExpiredNotice && !YouTubeSessionState.showExpiredSessionNotice) {
-            AlertDialog(
-                onDismissRequest = ScrobbleSessions::dismissLastFmExpiredNotice,
-                title = { Text(stringResource(Res.string.lastfm_session_expired_title)) },
-                text = { Text(stringResource(Res.string.lastfm_session_expired_description)) },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            ScrobbleSessions.dismissLastFmExpiredNotice()
-                            navigator.navigate(Screen.LastFm)
-                        },
-                        shapes = ButtonDefaults.shapes(),
-                    ) {
-                        Text(stringResource(Res.string.action_login))
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = ScrobbleSessions::dismissLastFmExpiredNotice, shapes = ButtonDefaults.shapes()) {
                         Text(stringResource(Res.string.action_not_now))
                     }
                 },
@@ -933,7 +907,6 @@ fun MetrolistApp(
                             onNavigateToStatistics = { navigator.navigate(Screen.Statistics) },
                             onNavigateToIntegrations = { navigator.navigate(Screen.Integrations) },
                             onNavigateToSettings = { navigator.navigate(Screen.Settings) },
-                            onNavigateToLastFm = { navigator.navigate(Screen.LastFm) },
                             onLogout = {
                                 coroutineScope.launch {
                                     authManager.clearAllCredentials()
@@ -1170,10 +1143,6 @@ fun MetrolistApp(
 
                             IncomingDestination.Recognition -> {
                                 navigator.navigate(Screen.Recognition)
-                            }
-
-                            IncomingDestination.LastFm -> {
-                                navigator.navigate(Screen.LastFm)
                             }
 
                             IncomingDestination.Player -> {
@@ -2096,8 +2065,6 @@ sealed class IncomingDestination {
 
     object Recognition : IncomingDestination()
 
-    object LastFm : IncomingDestination()
-
     object Player : IncomingDestination()
 
     data class Search(
@@ -2181,7 +2148,6 @@ fun Intent.toIncomingDestination(): IncomingDestination? {
         Intent.ACTION_APPLICATION_PREFERENCES -> IncomingDestination.Settings
         MainActivity.ACTION_BACKUP_RESTORE -> IncomingDestination.BackupRestore
         MainActivity.ACTION_RECOGNITION -> IncomingDestination.Recognition
-        MainActivity.ACTION_LASTFM -> IncomingDestination.LastFm
         else -> null
     }
 }
@@ -2579,7 +2545,7 @@ fun getEntryProvider(
             SettingsIntegrationsScreen(
                 onNavigateBack = { navigator.goBack() },
                 onNavigateToListenTogether = { navigator.navigate(Screen.ListenTogetherSettings) },
-                initialPage = SettingsPageId.LAST_FM,
+                initialPage = SettingsPageId.LISTEN_BRAINZ,
             )
         }
 

@@ -704,7 +704,7 @@ private fun buildIntegrationsRegistry(
         stringResource(Res.string.integrations),
         *listOfNotNull(
             SettingsPageId.DISCORD,
-            SettingsPageId.LAST_FM,
+            SettingsPageId.LAST_FM.takeIf { host.platform != SettingsPlatform.ANDROID },
             SettingsPageId.LISTEN_BRAINZ,
             SettingsPageId.DEVICE_CONNECT.takeIf { host.deviceConnect != null },
             SettingsPageId.LISTEN_TOGETHER.takeIf { host.listenTogetherManager != null || host.onOpenListenTogether != null },

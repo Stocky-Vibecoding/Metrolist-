@@ -340,11 +340,6 @@ fun SettingsScreen(
             add(SettingsPageId.ANDROID_AUTO)
         }
 
-    val isLastFmConnected =
-        SharedPreferences.shared.lastFmSession.isNotBlank() ||
-            SharedPreferences.shared.lastFmUsername.isNotBlank() ||
-            customCfg.lastFmUsername.isNotBlank()
-
     Box(Modifier.fillMaxSize()) {
         SharedSettingsScreen(
             host =
@@ -463,9 +458,7 @@ fun SettingsScreen(
                                         vkProvider = vkProvider,
                                         geminiClient = geminiClient,
                                         isYouTubeLoggedIn = authManager.isLoggedIn,
-                                        isLastFmLoggedIn = isLastFmConnected,
                                         onOpenYouTubeLogin = { navigator?.navigate(Screen.Login) },
-                                        onOpenLastFmLogin = { navigator?.navigate(Screen.LastFm) },
                                         bottomPadding = LocalSettingsPageBottomPadding.current,
                                         showTitleHeader = false,
                                     )

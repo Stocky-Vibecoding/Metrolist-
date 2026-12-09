@@ -180,12 +180,16 @@ data class CustomAppConfig(
     val aiCensorshipCheckEnabled: Boolean = false,
     val yandexToken: String = "",
     val vkToken: String = "",
-    val lastFmApiKey: String = "",
-    val lastFmSecret: String = "",
-    val lastFmUsername: String = "",
     val geminiApiKey: String = "",
     val geminiModelMode: String = MODEL_MODE_AUTO,
     val aiPlaylistSize: Int = 25,
+    val autoBackupEnabled: Boolean = true,
+    val telegramBackupEnabled: Boolean = false,
+    val telegramAutoBackupEnabled: Boolean = false,
+    val telegramBackupIncludeTokens: Boolean = false,
+    val telegramBotToken: String = "",
+    val telegramChatId: String = "",
+    val lastTelegramBackupMs: Long = 0L,
     val useWaveAsHome: Boolean = true,
     val mascotEnabled: Boolean = true,
     val mascotFolderUri: String = "",
@@ -282,7 +286,6 @@ class CustomConfigStore(
         val vkTokenChanged: Boolean
         val localProfileChanged: Boolean
         val learnedCensorshipChanged: Boolean
-        val lastFmChanged: Boolean
         synchronized(stateLock) {
             val previous = _config.value
             updated = transform(previous)
@@ -293,9 +296,6 @@ class CustomConfigStore(
                 previous.localAccountName != updated.localAccountName ||
                     previous.useLocalAccountOnly != updated.useLocalAccountOnly
             learnedCensorshipChanged = previous.learnedCensoredArtists != updated.learnedCensoredArtists
-            lastFmChanged =
-                previous.lastFmApiKey != updated.lastFmApiKey ||
-                    previous.lastFmSecret != updated.lastFmSecret
             _config.value = updated
         }
         publishSideEffects(
@@ -305,7 +305,6 @@ class CustomConfigStore(
             triggerTasteScan = true,
             localProfileChanged = localProfileChanged,
             learnedCensorshipChanged = learnedCensorshipChanged,
-            lastFmChanged = lastFmChanged,
         )
     }
 
@@ -821,14 +820,23 @@ class CustomConfigStore(
         editor.putBoolean(key, censored).apply()
     }
 
-    /** Собирается строго на лету по нажатию «Экспорт», лишних файлов в памяти не держит. */
-    fun exportToJson(extraLikedIds: Set<String> = emptySet()): String =
-        toJson(_config.value, extraLikedIds, includeCensorshipCache = true).toString(2)
+    /** Собирается строго на лету по нажатию «Экспорт» / автобэкапу, лишних файлов в памяти не держит. */
+    fun exportToJson(
+        extraLikedIds: Set<String> = emptySet(),
+        includeSecrets: Boolean = true,
+    ): String =
+        toJson(
+            cfg = _config.value,
+            extraLikedIds = extraLikedIds,
+            includeCensorshipCache = true,
+            includeScrobbles = true,
+            includeSecrets = includeSecrets,
+        ).toString(2)
 
     fun importFromJson(rawJson: String): Result<CustomAppConfig> =
         runCatching {
             val root = JSONObject(rawJson.trim())
-            val parsed = fromJson(root)
+            val parsedRaw = fromJson(root)
             root.optJSONObject("censorshipCache")?.let { censObj ->
                 val editor = censorshipPrefs.edit()
                 val keys = censObj.keys()
@@ -840,10 +848,52 @@ class CustomConfigStore(
                 }
                 editor.apply()
             }
+            root.optJSONArray("localScrobbles")?.let { scrobbleArr ->
+                val importedScrobbles =
+                    buildList {
+                        for (i in 0 until scrobbleArr.length()) {
+                            val item = scrobbleArr.optJSONObject(i) ?: continue
+                            val artist = item.optString("a").trim()
+                            val title = item.optString("t").trim()
+                            val ts = item.optLong("ts", 0L)
+                            if (artist.isNotBlank() && title.isNotBlank() && ts > 0L) {
+                                add(
+                                    LocalScrobble(
+                                        artist = artist,
+                                        title = title,
+                                        album = item.optString("alb").takeIf { it.isNotBlank() },
+                                        timestampSec = ts,
+                                        durationSec = item.optLong("d", -1L).takeIf { it > 0L },
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                if (importedScrobbles.isNotEmpty()) {
+                    LocalScrobbleHistory.mergeFromBackup(importedScrobbles)
+                }
+            }
+            val parsed: CustomAppConfig
             val yandexTokenChanged: Boolean
             val vkTokenChanged: Boolean
             synchronized(stateLock) {
                 val previous = _config.value
+                // Если бэкап был выгружен без токенов (например, из Telegram), сохраняем уже настроенные локально токены
+                parsed =
+                    parsedRaw.copy(
+                        yandexToken = parsedRaw.yandexToken.ifBlank { previous.yandexToken },
+                        vkToken = parsedRaw.vkToken.ifBlank { previous.vkToken },
+                        geminiApiKey = parsedRaw.geminiApiKey.ifBlank { previous.geminiApiKey },
+                        telegramBotToken = parsedRaw.telegramBotToken.ifBlank { previous.telegramBotToken },
+                        telegramChatId = parsedRaw.telegramChatId.ifBlank { previous.telegramChatId },
+                        telegramBackupEnabled =
+                            if (root.has("telegramBackupEnabled")) parsedRaw.telegramBackupEnabled else previous.telegramBackupEnabled,
+                        telegramAutoBackupEnabled =
+                            if (root.has("telegramAutoBackupEnabled")) parsedRaw.telegramAutoBackupEnabled else previous.telegramAutoBackupEnabled,
+                        telegramBackupIncludeTokens =
+                            if (root.has("telegramBackupIncludeTokens")) parsedRaw.telegramBackupIncludeTokens else previous.telegramBackupIncludeTokens,
+                        lastTelegramBackupMs = maxOf(parsedRaw.lastTelegramBackupMs, previous.lastTelegramBackupMs),
+                    )
                 yandexTokenChanged = previous.yandexToken != parsed.yandexToken
                 vkTokenChanged = previous.vkToken != parsed.vkToken
                 _config.value = parsed
@@ -855,7 +905,6 @@ class CustomConfigStore(
                 triggerTasteScan = parsed.externalTasteProfile.isEmpty(),
                 localProfileChanged = true,
                 learnedCensorshipChanged = true,
-                lastFmChanged = true,
             )
             parsed
         }
@@ -889,7 +938,6 @@ class CustomConfigStore(
         triggerTasteScan: Boolean,
         localProfileChanged: Boolean = true,
         learnedCensorshipChanged: Boolean = true,
-        lastFmChanged: Boolean = true,
     ) {
         persistChannel.trySend(updated)
         if (localProfileChanged) {
@@ -908,9 +956,6 @@ class CustomConfigStore(
                 CustomCatalogProvider.triggerBackgroundTasteScan(this, force = true)
             }
         }
-        if (lastFmChanged) {
-            applyRuntimeIntegrations(updated)
-        }
     }
 
     private fun loadInitial(): CustomAppConfig {
@@ -921,16 +966,18 @@ class CustomConfigStore(
     fun applyRuntimeIntegrations(
         @Suppress("UNUSED_PARAMETER") cfg: CustomAppConfig = _config.value,
     ) {
-        // Last.fm API переведён на Pro — граф артистов работает на Deezer + Я.Музыке, скробблинг на ListenBrainz.
+        // Граф артистов работает автономно на Я.Музыке + Deezer, скробблинг — локально в приложении.
     }
 
     private fun toJson(
         cfg: CustomAppConfig,
         extraLikedIds: Set<String> = emptySet(),
         includeCensorshipCache: Boolean = false,
+        includeScrobbles: Boolean = false,
+        includeSecrets: Boolean = true,
     ): JSONObject =
         JSONObject().apply {
-            put("schemaVersion", 8)
+            put("schemaVersion", 9)
             put("localAccountName", cfg.localAccountName)
             put("useLocalAccountOnly", cfg.useLocalAccountOnly)
             put("hybridResolverEnabled", cfg.hybridResolverEnabled)
@@ -938,14 +985,18 @@ class CustomConfigStore(
             put("cacheWaveAndDownloadLikes", cfg.cacheWaveAndDownloadLikes)
             put("hqCacheCompressionEnabled", cfg.hqCacheCompressionEnabled)
             put("aiCensorshipCheckEnabled", cfg.aiCensorshipCheckEnabled)
-            put("yandexToken", cfg.yandexToken)
-            put("vkToken", cfg.vkToken)
-            put("lastFmApiKey", cfg.lastFmApiKey)
-            put("lastFmSecret", cfg.lastFmSecret)
-            put("lastFmUsername", cfg.lastFmUsername)
-            put("geminiApiKey", cfg.geminiApiKey)
+            put("yandexToken", if (includeSecrets) cfg.yandexToken else "")
+            put("vkToken", if (includeSecrets) cfg.vkToken else "")
+            put("geminiApiKey", if (includeSecrets) cfg.geminiApiKey else "")
             put("geminiModelMode", cfg.geminiModelMode)
             put("aiPlaylistSize", cfg.aiPlaylistSize)
+            put("autoBackupEnabled", cfg.autoBackupEnabled)
+            put("telegramBackupEnabled", cfg.telegramBackupEnabled)
+            put("telegramAutoBackupEnabled", cfg.telegramAutoBackupEnabled)
+            put("telegramBackupIncludeTokens", cfg.telegramBackupIncludeTokens)
+            put("telegramBotToken", if (includeSecrets) cfg.telegramBotToken else "")
+            put("telegramChatId", if (includeSecrets) cfg.telegramChatId else "")
+            put("lastTelegramBackupMs", cfg.lastTelegramBackupMs)
             put("useWaveAsHome", cfg.useWaveAsHome)
             put("mascotEnabled", cfg.mascotEnabled)
             put("mascotFolderUri", cfg.mascotFolderUri)
@@ -1064,6 +1115,22 @@ class CustomConfigStore(
                     }
                 }
                 put("censorshipCache", censCacheObj)
+            }
+
+            if (includeScrobbles) {
+                val scrobblesArr = JSONArray()
+                LocalScrobbleHistory.exportAll().forEach { s ->
+                    scrobblesArr.put(
+                        JSONObject()
+                            .put("a", s.artist)
+                            .put("t", s.title)
+                            .apply {
+                                if (!s.album.isNullOrBlank()) put("alb", s.album)
+                                if (s.durationSec != null && s.durationSec > 0L) put("d", s.durationSec)
+                            }.put("ts", s.timestampSec),
+                    )
+                }
+                put("localScrobbles", scrobblesArr)
             }
         }
 
@@ -1192,12 +1259,16 @@ class CustomConfigStore(
             aiCensorshipCheckEnabled = obj.optBoolean("aiCensorshipCheckEnabled", defaults.aiCensorshipCheckEnabled),
             yandexToken = obj.optString("yandexToken", defaults.yandexToken),
             vkToken = obj.optString("vkToken", defaults.vkToken),
-            lastFmApiKey = obj.optString("lastFmApiKey", defaults.lastFmApiKey),
-            lastFmSecret = obj.optString("lastFmSecret", defaults.lastFmSecret),
-            lastFmUsername = obj.optString("lastFmUsername", defaults.lastFmUsername),
             geminiApiKey = obj.optString("geminiApiKey", defaults.geminiApiKey),
             geminiModelMode = obj.optString("geminiModelMode", defaults.geminiModelMode).ifBlank { CustomAppConfig.MODEL_MODE_AUTO },
             aiPlaylistSize = obj.optInt("aiPlaylistSize", defaults.aiPlaylistSize).coerceIn(10, 100),
+            autoBackupEnabled = obj.optBoolean("autoBackupEnabled", defaults.autoBackupEnabled),
+            telegramBackupEnabled = obj.optBoolean("telegramBackupEnabled", defaults.telegramBackupEnabled),
+            telegramAutoBackupEnabled = obj.optBoolean("telegramAutoBackupEnabled", defaults.telegramAutoBackupEnabled),
+            telegramBackupIncludeTokens = obj.optBoolean("telegramBackupIncludeTokens", defaults.telegramBackupIncludeTokens),
+            telegramBotToken = obj.optString("telegramBotToken", defaults.telegramBotToken),
+            telegramChatId = obj.optString("telegramChatId", defaults.telegramChatId),
+            lastTelegramBackupMs = obj.optLong("lastTelegramBackupMs", 0L).coerceAtLeast(0L),
             useWaveAsHome = obj.optBoolean("useWaveAsHome", defaults.useWaveAsHome),
             mascotEnabled = obj.optBoolean("mascotEnabled", defaults.mascotEnabled),
             mascotFolderUri = obj.optString("mascotFolderUri", defaults.mascotFolderUri),

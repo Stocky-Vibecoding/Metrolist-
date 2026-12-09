@@ -51,10 +51,10 @@ import com.metrolist.android.custom.CustomCatalogProvider
 import com.metrolist.android.custom.CustomConfigStore
 import com.metrolist.android.custom.CustomMediaCacheManager
 import com.metrolist.android.custom.HybridStreamResolver
-import com.metrolist.android.custom.LastFmOfflineBuffer
+import com.metrolist.android.custom.LocalScrobble
+import com.metrolist.android.custom.LocalScrobbleHistory
 import com.metrolist.android.custom.MascotEventPhrases
 import com.metrolist.android.custom.MascotEventType
-import com.metrolist.android.custom.PendingScrobble
 import com.metrolist.android.data.PlayHistoryRepository
 import com.metrolist.android.deviceconnect.AndroidDeviceConnect
 import com.metrolist.android.listentogether.AndroidListenTogetherManager
@@ -274,10 +274,6 @@ class MusicService :
         @Volatile
         var isRunning: Boolean = false
             private set
-
-        /** Подключается в App.kt для отправки накопленных в офлайне скробблов Last.fm при возврате сети. */
-        @Volatile
-        var offlineScrobbleSender: (suspend (PendingScrobble) -> Boolean)? = null
     }
 
     private val binder = MusicBinder()
@@ -384,7 +380,6 @@ class MusicService :
     private var streamRecoveryBudget: PlaybackRecoveryBudget? = null
     private var consecutiveFailureSkips = 0
     private val healthyQueueRequestIds = linkedSetOf<Long>()
-    private var offlineScrobbleFlushJob: Job? = null
 
     // Трекинг реального времени прослушивания (>75%), быстрых скипов (<28с) и офлайн-скробблов
     private var trackedInstanceId: Long = 0L
@@ -397,7 +392,7 @@ class MusicService :
     private var trackedHeardRecorded: Boolean = false
     private var trackedCompletedRecorded: Boolean = false
     private var trackedFinalized: Boolean = false
-    private var trackedOfflineScrobbled: Boolean = false
+    private var trackedLocalScrobbled: Boolean = false
 
     private var lastPersistenceState: PersistPlayerState? = null
     private val playbackPersistenceRequests = Channel<PlaybackPersistenceWriter.Request>(Channel.CONFLATED)
@@ -1098,7 +1093,7 @@ class MusicService :
                 player.isPlaying.map { Unit },
             ).collect { updatePodcastProgress() }
         }
-        // Отслеживание реального времени прослушивания (>75%), быстрых скипов (<28с) и офлайн-буфера скробблов Last.fm
+        // Отслеживание реального времени прослушивания (>75%), быстрых скипов (<28с) и локального скробблинга приложения
         serviceScope.launch {
             combine(
                 player.playbackInstanceId,
@@ -1138,7 +1133,7 @@ class MusicService :
                     trackedHeardRecorded = false
                     trackedCompletedRecorded = false
                     trackedFinalized = false
-                    trackedOfflineScrobbled = false
+                    trackedLocalScrobbled = false
                     return@collect
                 }
                 if (instanceId <= 0L || song == null) return@collect
@@ -1185,15 +1180,12 @@ class MusicService :
                             (effectiveDurationMs >= 30_000L && playedMs >= effectiveDurationMs / 2L) ||
                                 (effectiveDurationMs <= 0L && playedMs >= 45_000L)
                         )
-                val missingDurationForCoreScrobbler = song.duration?.takeIf { it > 0L } == null
-                if (!trackedOfflineScrobbled && missingDurationForCoreScrobbler && reachedScrobble &&
-                    externalReportingEnabled && !PlaybackNetworkStateStore.current.connected
-                ) {
-                    trackedOfflineScrobbled = true
+                if (!trackedLocalScrobbled && reachedScrobble) {
+                    trackedLocalScrobbled = true
                     val artistStr = song.artists.joinToString(", ") { it.name }.trim()
                     if (artistStr.isNotBlank() && song.title.isNotBlank()) {
-                        LastFmOfflineBuffer.enqueue(
-                            PendingScrobble(
+                        LocalScrobbleHistory.record(
+                            LocalScrobble(
                                 artist = artistStr,
                                 title = song.title,
                                 album = song.album?.name,
@@ -1272,13 +1264,6 @@ class MusicService :
                     if (!isFirst) {
                         player.invalidateActiveStreamForNetworkChange()
                         queueCoordinator.refreshWaveTailAfterNetworkRestored()
-                    }
-                    val sender = offlineScrobbleSender
-                    if (sender != null && LastFmOfflineBuffer.pendingCount() > 0 && offlineScrobbleFlushJob?.isActive != true) {
-                        offlineScrobbleFlushJob =
-                            serviceScope.launch(Dispatchers.IO) {
-                                LastFmOfflineBuffer.flushPending(sender)
-                            }
                     }
                 }
             }

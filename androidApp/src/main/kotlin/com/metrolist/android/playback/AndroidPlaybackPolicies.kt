@@ -52,7 +52,6 @@ import com.metrolist.innertubex.sabr.SabrVideoVariant
 import com.metrolist.innertubex.sabr.findSabrProtocolException
 import com.metrolist.shared.BuildConfig
 import com.metrolist.shared.api.PlaylistPage
-import com.metrolist.shared.api.lastfm.LastFM
 import com.metrolist.shared.cast.CastDevice
 import com.metrolist.shared.cast.CastError
 import com.metrolist.shared.cast.CastMedia

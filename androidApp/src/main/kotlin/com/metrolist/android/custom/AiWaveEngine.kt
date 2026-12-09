@@ -26,7 +26,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -80,6 +79,8 @@ private data class LiveFreshPoolResult(
 class AiWaveEngine(
     private val configStore: CustomConfigStore,
     private val geminiClient: GeminiClient,
+    private val yandexProvider: YandexMusicProvider,
+    private val deezerClient: DeezerReferenceClient,
 ) {
     private val waveMutex = Mutex()
     private val sessionSkippedUntilMs = ConcurrentHashMap<String, Long>()
@@ -926,25 +927,26 @@ class AiWaveEngine(
                     when {
                         resolvedOnline.isNotEmpty() -> resolvedOnline
                         else -> {
-                            val canTryLastFm =
+                            val canTryGraphFallback =
                                 PlaybackNetworkStateStore.current.connected &&
                                     !CustomMediaCacheManager.isNetworkUnstable()
-                            val lastFmSongs =
-                                if (canTryLastFm) {
-                                    withTimeoutOrNull(5_000L) {
-                                        generateLastFmFallbackSongs(
+                            val graphFallbackSongs =
+                                if (canTryGraphFallback) {
+                                    withTimeoutOrNull(6_000L) {
+                                        generateGraphFallbackSongs(
                                             cfg = cfg,
                                             seedSong = seedSong,
                                             profile = profile,
                                             excludeIds = excludeIds,
+                                            excludeTrackKeys = excludeTrackKeys,
                                             limit = targetCount,
                                         )
                                     }.orEmpty()
                                 } else {
                                     emptyList()
                                 }
-                            if (lastFmSongs.isNotEmpty()) {
-                                lastFmSongs
+                            if (graphFallbackSongs.isNotEmpty()) {
+                                graphFallbackSongs
                             } else {
                                 val offlineSongs = buildOfflineWaveSongs(excludeIds = excludeIds, limit = targetCount)
                                 if (offlineSongs.isNotEmpty()) {
@@ -1412,18 +1414,16 @@ class AiWaveEngine(
         ).take(limit)
     }
 
-    /** Резервная дозагрузка похожих треков через Last.fm (при 429 от Gemini). */
-    private suspend fun generateLastFmFallbackSongs(
+    /** Резервная дозагрузка похожих треков через автономный граф Яндекс.Музыки + Deezer (при 429/сбое Gemini). */
+    private suspend fun generateGraphFallbackSongs(
         cfg: CustomAppConfig,
         seedSong: SongItem?,
         profile: StructuredTasteProfile,
         excludeIds: Set<String>,
+        excludeTrackKeys: Set<String>,
         limit: Int,
     ): List<SongItem> =
         withContext(Dispatchers.IO) {
-            val apiKey = cfg.lastFmApiKey.trim()
-            if (apiKey.isBlank()) return@withContext emptyList()
-
             val suggestions = mutableListOf<AiTrackSuggestion>()
             val seen = HashSet<String>()
 
@@ -1434,35 +1434,50 @@ class AiWaveEngine(
                 val a = artist.trim()
                 val t = title.trim()
                 if (a.isBlank() || t.isBlank()) return
-                val k = CustomConfigStore.buildTrackKey(a, t)
-                if (k.isNotBlank() && seen.add(k)) {
+                val k = CustomConfigStore.buildCanonicalTrackKey(a, t)
+                if (k.isNotBlank() && k !in excludeTrackKeys && seen.add(k)) {
                     suggestions.add(AiTrackSuggestion(artist = a, title = t))
                 }
             }
 
-            if (seedSong != null) {
-                val seedArtist = seedSong.artists.joinToString(", ") { it.name }.trim()
-                fetchLastFmSimilarTracks(apiKey, seedArtist, seedSong.title, limit = 16).forEach {
-                    addSuggestion(it.artist, it.title)
-                }
-            }
-
+            val ruAnchors = profile.topArtists.filter { LocalCensorshipAdvisor.isRussianTrack(it, "") }.shuffled().take(2)
+            val foreignAnchors = profile.topArtists.filterNot { LocalCensorshipAdvisor.isRussianTrack(it, "") }.shuffled().take(2)
             val anchorArtists =
                 buildList {
                     seedSong?.artists?.firstOrNull()?.name?.takeIf { it.isNotBlank() }?.let(::add)
-                    addAll(profile.topArtists.shuffled().take(4))
-                }.distinct().take(4)
-
-            for (artist in anchorArtists) {
-                if (suggestions.size >= limit + 6) break
-                val similarArtists = fetchLastFmSimilarArtists(apiKey, artist, limit = 4)
-                for (sim in similarArtists.shuffled().take(3)) {
-                    fetchLastFmArtistTopTracks(apiKey, sim, limit = 3).forEach {
-                        addSuggestion(it.artist, it.title)
+                    if (cfg.waveLanguage == WaveLanguage.ANY) {
+                        addAll(ruAnchors)
+                        addAll(foreignAnchors)
                     }
-                    if (suggestions.size >= limit + 6) break
+                    addAll(profile.topArtists.shuffled().take(4))
+                }.distinctBy { CustomConfigStore.buildArtistKey(it) }.take(4)
+
+            if (anchorArtists.isEmpty()) return@withContext emptyList()
+
+            val similarByAnchor =
+                coroutineScope {
+                    anchorArtists
+                        .map { artist ->
+                            async(Dispatchers.IO) { artist to fetchGraphSimilarArtists(artist, limit = 5) }
+                        }.awaitAll()
                 }
-            }
+
+            val targetArtists =
+                buildList {
+                    similarByAnchor.forEach { (_, sims) -> addAll(sims.shuffled().take(3)) }
+                    addAll(anchorArtists)
+                }.distinctBy { CustomConfigStore.buildArtistKey(it) }
+                    .filter { !configStore.isArtistAutoMuted(it) }
+                    .take(10)
+
+            val trackBatches =
+                coroutineScope {
+                    targetArtists
+                        .map { art ->
+                            async(Dispatchers.IO) { fetchGraphArtistTopTracks(art, limit = 4) }
+                        }.awaitAll()
+                }
+            trackBatches.flatten().forEach { addSuggestion(it.artist, it.title) }
 
             if (suggestions.isEmpty()) return@withContext emptyList()
             val filtered = filterSuggestionsByFeedback(suggestions.shuffled(), respectPlayedCooldown = true)
@@ -1470,113 +1485,44 @@ class AiWaveEngine(
             diversifyWaveSongs(
                 songs =
                     filterSongsByFeedback(resolved, respectSessionSkips = true, respectPlayedCooldown = true)
-                        .filter { it.id !in excludeIds }
-                        .map(::withFallbackCover),
+                        .filter { song ->
+                            val art = song.artists.joinToString(", ") { it.name }.trim()
+                            val k = CustomConfigStore.buildCanonicalTrackKey(art, song.title)
+                            song.id !in excludeIds && (k.isBlank() || k !in excludeTrackKeys)
+                        }.map(::withFallbackCover),
                 cfg = cfg,
             )
         }
 
-    private suspend fun fetchLastFmSimilarTracks(
-        apiKey: String,
+    /** Граф похожих артистов: РУ-сцена → Яндекс.Музыка (фолбэк Deezer), зарубежка → Deezer (фолбэк Яндекс). */
+    private suspend fun fetchGraphSimilarArtists(
         artist: String,
-        title: String,
         limit: Int,
-    ): List<AiTrackSuggestion> =
-        try {
-            val url =
-                "https://ws.audioscrobbler.com/2.0/?method=track.getsimilar" +
-                    "&artist=${CustomHttp.urlEncode(artist)}" +
-                    "&track=${CustomHttp.urlEncode(title)}" +
-                    "&limit=$limit&api_key=${CustomHttp.urlEncode(apiKey)}&format=json"
-            val resp = CustomHttp.get(url, timeoutMs = 6_000)
-            if (!resp.isSuccess) {
-                emptyList()
-            } else {
-                val arr = JSONObject(resp.body).optJSONObject("similartracks")?.optJSONArray("track")
-                if (arr == null) {
-                    emptyList()
-                } else {
-                    buildList {
-                        for (i in 0 until arr.length()) {
-                            val o = arr.optJSONObject(i) ?: continue
-                            val t = o.optString("name").trim()
-                            val a = o.optJSONObject("artist")?.optString("name").orEmpty().trim()
-                            if (a.isNotBlank() && t.isNotBlank()) add(AiTrackSuggestion(a, t))
-                        }
-                    }
-                }
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            emptyList()
+    ): List<String> {
+        val isRu = LocalCensorshipAdvisor.isRussianTrack(artist, "")
+        return if (isRu) {
+            val fromYandex = yandexProvider.fetchSimilarArtists(artist, limit = limit)
+            if (fromYandex.isNotEmpty()) fromYandex else deezerClient.fetchRelatedArtists(artist, limit = limit)
+        } else {
+            val fromDeezer = deezerClient.fetchRelatedArtists(artist, limit = limit)
+            if (fromDeezer.isNotEmpty()) fromDeezer else yandexProvider.fetchSimilarArtists(artist, limit = limit)
         }
+    }
 
-    private suspend fun fetchLastFmSimilarArtists(
-        apiKey: String,
+    /** Популярные треки артиста из Яндекса (РУ) или Deezer (зарубежка) без ключей. */
+    private suspend fun fetchGraphArtistTopTracks(
         artist: String,
         limit: Int,
-    ): List<String> =
-        try {
-            val url =
-                "https://ws.audioscrobbler.com/2.0/?method=artist.getsimilar" +
-                    "&artist=${CustomHttp.urlEncode(artist)}" +
-                    "&limit=$limit&api_key=${CustomHttp.urlEncode(apiKey)}&format=json"
-            val resp = CustomHttp.get(url, timeoutMs = 6_000)
-            if (!resp.isSuccess) {
-                emptyList()
-            } else {
-                val arr = JSONObject(resp.body).optJSONObject("similarartists")?.optJSONArray("artist")
-                if (arr == null) {
-                    emptyList()
-                } else {
-                    buildList {
-                        for (i in 0 until arr.length()) {
-                            val name = arr.optJSONObject(i)?.optString("name")?.trim().orEmpty()
-                            if (name.isNotBlank()) add(name)
-                        }
-                    }
-                }
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            emptyList()
+    ): List<AiTrackSuggestion> {
+        val isRu = LocalCensorshipAdvisor.isRussianTrack(artist, "")
+        return if (isRu) {
+            val fromYandex = yandexProvider.fetchArtistTopTracks(artist, limit = limit)
+            if (fromYandex.isNotEmpty()) fromYandex else deezerClient.fetchArtistTopTracks(artist, limit = limit)
+        } else {
+            val fromDeezer = deezerClient.fetchArtistTopTracks(artist, limit = limit)
+            if (fromDeezer.isNotEmpty()) fromDeezer else yandexProvider.fetchArtistTopTracks(artist, limit = limit)
         }
-
-    private suspend fun fetchLastFmArtistTopTracks(
-        apiKey: String,
-        artist: String,
-        limit: Int,
-    ): List<AiTrackSuggestion> =
-        try {
-            val url =
-                "https://ws.audioscrobbler.com/2.0/?method=artist.gettoptracks" +
-                    "&artist=${CustomHttp.urlEncode(artist)}" +
-                    "&limit=$limit&api_key=${CustomHttp.urlEncode(apiKey)}&format=json"
-            val resp = CustomHttp.get(url, timeoutMs = 6_000)
-            if (!resp.isSuccess) {
-                emptyList()
-            } else {
-                val arr = JSONObject(resp.body).optJSONObject("toptracks")?.optJSONArray("track")
-                if (arr == null) {
-                    emptyList()
-                } else {
-                    buildList {
-                        for (i in 0 until arr.length()) {
-                            val o = arr.optJSONObject(i) ?: continue
-                            val t = o.optString("name").trim()
-                            val a = o.optJSONObject("artist")?.optString("name").orEmpty().trim().ifBlank { artist }
-                            if (t.isNotBlank()) add(AiTrackSuggestion(a, t))
-                        }
-                    }
-                }
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            emptyList()
-        }
+    }
 
     private fun SongItem.primaryArtistKey(): String =
         CustomConfigStore.buildArtistKey(artists.joinToString(", ") { it.name }.trim())
@@ -1977,7 +1923,7 @@ class AiWaveEngine(
                     appendLine("• Ядро любимых артистов: ${profile.topArtists.joinToString(", ")}.")
                 }
                 if (profile.graphNeighborHints.isNotEmpty()) {
-                    appendLine("• Соседи по графу сцены (Last.fm similar / фиты — используй как ориентир по сцене, НЕ нарушая квоту языка): ${profile.graphNeighborHints.joinToString(", ")}.")
+                    appendLine("• Соседи по графу сцены (Яндекс.Музыка / Deezer similar / фиты — используй как ориентир по сцене, НЕ нарушая квоту языка): ${profile.graphNeighborHints.joinToString(", ")}.")
                 }
                 if (profile.extraContextTracks.isNotEmpty()) {
                     appendLine("• Дополнительный контекст вкуса: ${profile.extraContextTracks.joinToString("; ")}.")
@@ -2099,8 +2045,8 @@ class AiWaveEngine(
         songs.filter { isCandidateFeedbackClean(it, respectSessionSkips, respectPlayedCooldown) }
 
     /**
-     * Единая модель вкуса строго на локальной базе (без истории YouTube):
-     * локальные лайки + локальный топ артистов + сигналы текущей сессии + фоновый externalTasteProfile + Last.fm.
+     * Единая модель вкуса строго на локальной базе (без истории YouTube и без Last.fm):
+     * локальные лайки + локальные скробблы + локальный топ артистов + сигналы текущей сессии + externalTasteProfile (+ опционально ListenBrainz).
      */
     private suspend fun collectStructuredTasteProfile(cfg: CustomAppConfig): StructuredTasteProfile =
         withContext(Dispatchers.IO) {
@@ -2155,28 +2101,26 @@ class AiWaveEngine(
                 if (art.isNotBlank()) bumpArtist(art, weight = 2.0)
             }
 
-            if (cfg.lastFmUsername.isNotBlank() && LastFM.apiKeyConfigured()) {
+            // Локальная история скробблов внутри приложения (мгновенно, офлайн)
+            LocalScrobbleHistory.recent(limit = 30).forEachIndexed { idx, s ->
+                if (idx < 10) {
+                    addCore(s.artist, s.title, artistWeight = 3.5)
+                } else if (s.artist.isNotBlank()) {
+                    bumpArtist(s.artist, weight = 1.5)
+                }
+            }
+
+            // Опционально: если подключён ListenBrainz, дополняем свежими прослушиваниями
+            val lbUser =
+                ScrobbleSessions.current(ScrobbleProvider.LISTEN_BRAINZ)?.account
+                    ?.takeIf { it.isNotBlank() }
+                    ?: Settings.shared.listenBrainzUsername.trim().takeIf { it.isNotBlank() && Settings.shared.listenBrainzEnabled }
+            if (!lbUser.isNullOrBlank() && PlaybackNetworkStateStore.current.connected) {
                 try {
-                    withTimeoutOrNull(3_000L) {
-                        val recent = LastFM.getRecentTracks(GlobalYouTube.client, cfg.lastFmUsername.trim(), limit = 10).getOrNull()
-                        if (recent != null) {
-                            val root = JSONObject(recent.toString())
-                            val trackArr = root.optJSONObject("recenttracks")?.optJSONArray("track") ?: root.optJSONArray("track")
-                            if (trackArr != null) {
-                                for (i in 0 until trackArr.length()) {
-                                    val obj = trackArr.optJSONObject(i) ?: continue
-                                    val name = obj.optString("name").trim()
-                                    val art = obj.optJSONObject("artist")?.optString("#text").orEmpty().trim()
-                                    addCore(art, name, artistWeight = 4.0)
-                                }
-                            }
-                        }
-                        val top = LastFM.getTopTracks(GlobalYouTube.client, cfg.lastFmUsername.trim(), period = "1month", limit = 10).getOrNull()
-                        top?.forEach { t ->
-                            val art = t.artist?.name?.trim().orEmpty()
-                            val name = t.name.trim()
-                            if (art.isNotBlank()) bumpArtist(art, weight = 4.0)
-                            if (coreRecent.size < 14) addCore(art, name, artistWeight = 2.0)
+                    withTimeoutOrNull(2_500L) {
+                        val listens = ListenBrainz.getRecentListens(GlobalYouTube.client, lbUser, count = 12).getOrNull()
+                        listens?.forEach { item ->
+                            addCore(item.artist, item.track, artistWeight = 2.5)
                         }
                     }
                 } catch (e: CancellationException) {
@@ -2226,7 +2170,7 @@ class AiWaveEngine(
 
             val sessionPositives = synchronized(sessionLock) { sessionPositiveLabels.take(5) }
 
-            // «Лестница открытий»: собираем соседей по графу из Last.fm similar + фитов дослушанных треков
+            // «Лестница открытий»: собираем соседей по графу из Яндекс.Музыки (РУ) + Deezer (зарубежка) + фитов
             val graphNeighbors = LinkedHashSet<String>()
             val coreNormSet = topArtists.mapTo(HashSet()) { CustomConfigStore.buildArtistKey(it) }
             sessionPositives.forEach { label ->
@@ -2241,8 +2185,7 @@ class AiWaveEngine(
                     }
                 }
             }
-            val lastFmKey = cfg.lastFmApiKey.trim()
-            if (lastFmKey.isNotBlank()) {
+            if (PlaybackNetworkStateStore.current.connected && !CustomMediaCacheManager.isNetworkUnstable()) {
                 val ruAnchors = topArtists.filter { LocalCensorshipAdvisor.isRussianTrack(it, "") }.shuffled().take(2)
                 val foreignAnchors = topArtists.filterNot { LocalCensorshipAdvisor.isRussianTrack(it, "") }.shuffled().take(2)
                 val seedForGraph =
@@ -2252,25 +2195,27 @@ class AiWaveEngine(
                             foreignAnchors +
                             topArtists.shuffled().take(3)
                     ).distinct().take(4)
-                try {
-                    withTimeoutOrNull(1_800L) {
-                        coroutineScope {
-                            seedForGraph
-                                .map { anchor ->
-                                    async(Dispatchers.IO) { fetchLastFmSimilarArtists(lastFmKey, anchor, limit = 5) }
-                                }.awaitAll()
-                                .flatten()
-                                .forEach { sim ->
-                                    val k = CustomConfigStore.buildArtistKey(sim)
-                                    if (k.isNotBlank() && k !in coreNormSet && !configStore.isArtistAutoMuted(sim)) {
-                                        graphNeighbors.add(sim)
+                if (seedForGraph.isNotEmpty()) {
+                    try {
+                        withTimeoutOrNull(2_200L) {
+                            coroutineScope {
+                                seedForGraph
+                                    .map { anchor ->
+                                        async(Dispatchers.IO) { fetchGraphSimilarArtists(anchor, limit = 5) }
+                                    }.awaitAll()
+                                    .flatten()
+                                    .forEach { sim ->
+                                        val k = CustomConfigStore.buildArtistKey(sim)
+                                        if (k.isNotBlank() && k !in coreNormSet && !configStore.isArtistAutoMuted(sim)) {
+                                            graphNeighbors.add(sim)
+                                        }
                                     }
-                                }
+                            }
                         }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
                     }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
                 }
             }
 
@@ -2298,7 +2243,7 @@ class AiWaveEngine(
             )
         }
 
-    /** Параллельный резолв для плейлистов и Last.fm фолбэка (пачки по 8). */
+    /** Параллельный резолв для плейлистов и графового фолбэка (пачки по 8). */
     private suspend fun resolveSuggestionsToSongs(
         suggestions: List<AiTrackSuggestion>,
         maxResults: Int = DEFAULT_WAVE_BATCH_SIZE,

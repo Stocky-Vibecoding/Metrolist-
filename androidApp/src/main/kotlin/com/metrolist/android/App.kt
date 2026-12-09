@@ -42,7 +42,6 @@ import com.metrolist.android.playback.SongDownloadManager
 import com.metrolist.android.playlistimport.AndroidPlaylistImportNotifier
 import com.metrolist.android.quicksettings.MusicRecognizerTileService
 import com.metrolist.android.recognition.MusicRecognitionService
-import com.metrolist.android.scrobble.LastFmSessionNotification
 import com.metrolist.android.ui.GlobalPlaybackNetworkMonitor
 import com.metrolist.android.update.AppUpdateManager
 import com.metrolist.android.utils.CrashHandler
@@ -55,8 +54,6 @@ import com.metrolist.android.widget.PlaylistWidgetReceiver
 import com.metrolist.android.widget.RecognizerWidgetReceiver
 import com.metrolist.android.widget.RecognizerWidgets
 import com.metrolist.android.widget.TurntableWidgetReceiver
-import com.metrolist.shared.api.lastfm.LastFM
-import com.metrolist.shared.api.lastfm.LastFmGalleryBrowser
 import com.metrolist.shared.api.playlistSongs
 import com.metrolist.shared.auth.AuthManager
 import com.metrolist.shared.db.MusicDatabase
@@ -94,7 +91,6 @@ import org.koin.android.ext.koin.androidContext
 import org.koin.core.context.startKoin
 import timber.log.Timber
 import java.io.File
-import com.metrolist.shared.BuildConfig as SharedBuildConfig
 
 class App :
     Application(),
@@ -230,8 +226,10 @@ class App :
 
     private fun initializeApp(appStart: Long) {
         checkAndroidDatabaseVersion(this)
-        LastFM.initialize(SharedBuildConfig.LASTFM_API_KEY, SharedBuildConfig.LASTFM_SECRET)
-        LastFM.renderedPageLoader = LastFmGalleryBrowser::load
+        // Last.fm полностью выведен из Metrolist++ — отключаем унаследованные флаги при обновлении с v14.0.8
+        Settings.shared.lastFmEnabled = false
+        Settings.shared.lastFmActivityEnabled = false
+        Settings.shared.lastFmSessionExpired = false
         playbackNetworkMonitor.start()
         AppLocale.sync(this)
         onboardingManager = OnboardingManager(this)
@@ -288,31 +286,6 @@ class App :
                 }
             }
         }
-        MusicService.offlineScrobbleSender = { pending ->
-            val sessionKey =
-                Settings.shared.lastFmSession
-                    .takeIf {
-                        it.isNotBlank() &&
-                            Settings.shared.lastFmEnabled &&
-                            Settings.shared.lastFmActivityEnabled &&
-                            !Settings.shared.lastFmSessionExpired
-                    }
-            if (sessionKey == null) {
-                false
-            } else {
-                LastFM
-                    .scrobble(
-                        GlobalYouTube.client,
-                        pending.artist,
-                        pending.title,
-                        pending.timestampSec,
-                        pending.album,
-                        pending.artist,
-                        pending.durationSec,
-                        sessionKey,
-                    ).isSuccess
-            }
-        }
 
         get<CoroutineScope>().launch(Dispatchers.Main.immediate) {
             observeDiscordInitialization {
@@ -350,7 +323,6 @@ class App :
                 .build(),
         )
         AndroidPlaylistImportNotifier.ensureChannel(this)
-        LastFmSessionNotification.register(this)
 
         Timber.tag(TAG).d("App onCreate complete elapsed=%dms", SystemClock.elapsedRealtime() - appStart)
     }

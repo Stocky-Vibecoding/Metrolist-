@@ -68,7 +68,7 @@ data class TrackBinding(
     val updatedAtMs: Long = System.currentTimeMillis(),
 )
 
-data class PendingScrobble(
+data class LocalScrobble(
     val artist: String,
     val title: String,
     val album: String? = null,
@@ -260,16 +260,20 @@ object TrackBindingCache {
         )
 }
 
-/** Локальный офлайн-буфер скробблов Last.fm (отправляются при возврате сети). */
-object LastFmOfflineBuffer {
-    private const val TAG = "LastFmOfflineBuffer"
-    private const val FILE_NAME = "custom_lastfm_offline_queue.json"
-    private const val MAX_ITEMS = 250
+/** Внутренний журнал прослушиваний (локальный скробблинг приложения, включается в бэкапы). */
+object LocalScrobbleHistory {
+    private const val TAG = "LocalScrobbleHistory"
+    private const val FILE_NAME = "custom_scrobble_history_v1.json"
+    private const val LEGACY_FILE_NAME = "custom_lastfm_offline_queue.json"
+    private const val MAX_ITEMS = 2_000
 
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val persistChannel = Channel<Unit>(Channel.CONFLATED)
     private val lock = Any()
-    private val queue = ArrayList<PendingScrobble>()
+    private val history = ArrayList<LocalScrobble>()
+
+    private val _countFlow = MutableStateFlow(0)
+    val countFlow: StateFlow<Int> = _countFlow.asStateFlow()
 
     @Volatile
     private var storageFile: File? = null
@@ -277,65 +281,115 @@ object LastFmOfflineBuffer {
     fun init(appContext: Context) {
         if (storageFile != null) return
         val file = File(appContext.filesDir, FILE_NAME)
+        val legacyFile = File(appContext.filesDir, LEGACY_FILE_NAME)
         storageFile = file
         ioScope.launch {
             loadFromDisk(file)
+            if (legacyFile.exists()) {
+                val before = synchronized(lock) { history.size }
+                loadFromDisk(legacyFile)
+                val after = synchronized(lock) { history.size }
+                if (after > before) {
+                    writeSnapshotToDisk(file)
+                }
+                runCatching { legacyFile.delete() }
+            }
             for (signal in persistChannel) {
                 writeSnapshotToDisk(file)
             }
         }
     }
 
-    fun pendingCount(): Int = synchronized(lock) { queue.size }
+    fun count(): Int = synchronized(lock) { history.size }
 
-    fun enqueue(scrobble: PendingScrobble) {
-        if (scrobble.artist.isBlank() || scrobble.title.isBlank()) return
+    fun record(scrobble: LocalScrobble) {
+        val cleanArtist = scrobble.artist.trim()
+        val cleanTitle = scrobble.title.trim()
+        if (cleanArtist.isBlank() || cleanTitle.isBlank()) return
+        val normalized = scrobble.copy(artist = cleanArtist, title = cleanTitle)
+        var added = false
         synchronized(lock) {
             val duplicate =
-                queue.any {
-                    it.artist.equals(scrobble.artist, ignoreCase = true) &&
-                        it.title.equals(scrobble.title, ignoreCase = true) &&
-                        abs(it.timestampSec - scrobble.timestampSec) < 30L
+                history.any {
+                    it.artist.equals(normalized.artist, ignoreCase = true) &&
+                        it.title.equals(normalized.title, ignoreCase = true) &&
+                        abs(it.timestampSec - normalized.timestampSec) < 60L
                 }
-            if (duplicate) return
-            queue.add(scrobble)
-            while (queue.size > MAX_ITEMS) {
-                queue.removeAt(0)
+            if (!duplicate) {
+                history.add(normalized)
+                if (history.size > MAX_ITEMS) {
+                    history.sortBy { it.timestampSec }
+                    while (history.size > MAX_ITEMS) {
+                        history.removeAt(0)
+                    }
+                }
+                _countFlow.value = history.size
+                added = true
             }
+        }
+        if (added) {
+            persistChannel.trySend(Unit)
+        }
+    }
+
+    /** Последние прослушивания (от новых к старым). */
+    fun recent(limit: Int = 50): List<LocalScrobble> =
+        synchronized(lock) {
+            history
+                .asSequence()
+                .sortedByDescending { it.timestampSec }
+                .take(limit.coerceAtLeast(1))
+                .toList()
+        }
+
+    fun exportAll(): List<LocalScrobble> =
+        synchronized(lock) {
+            history.sortedBy { it.timestampSec }
+        }
+
+    fun mergeFromBackup(entries: List<LocalScrobble>): Int {
+        if (entries.isEmpty()) return 0
+        var addedCount = 0
+        synchronized(lock) {
+            entries.forEach { raw ->
+                val artist = raw.artist.trim()
+                val title = raw.title.trim()
+                if (artist.isBlank() || title.isBlank() || raw.timestampSec <= 0L) return@forEach
+                val duplicate =
+                    history.any {
+                        it.artist.equals(artist, ignoreCase = true) &&
+                            it.title.equals(title, ignoreCase = true) &&
+                            abs(it.timestampSec - raw.timestampSec) < 60L
+                    }
+                if (!duplicate) {
+                    history.add(raw.copy(artist = artist, title = title))
+                    addedCount += 1
+                }
+            }
+            if (addedCount > 0) {
+                history.sortBy { it.timestampSec }
+                while (history.size > MAX_ITEMS) {
+                    history.removeAt(0)
+                }
+                _countFlow.value = history.size
+            }
+        }
+        if (addedCount > 0) {
+            persistChannel.trySend(Unit)
+        }
+        return addedCount
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            history.clear()
+            _countFlow.value = 0
         }
         persistChannel.trySend(Unit)
     }
 
-    suspend fun flushPending(sender: suspend (PendingScrobble) -> Boolean): Int {
-        val snapshot = synchronized(lock) { queue.toList() }
-        if (snapshot.isEmpty()) return 0
-        val sent = mutableListOf<PendingScrobble>()
-        for (item in snapshot) {
-            val ok =
-                try {
-                    sender(item)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    false
-                }
-            if (ok) {
-                sent.add(item)
-            } else {
-                break
-            }
-        }
-        if (sent.isNotEmpty()) {
-            synchronized(lock) {
-                queue.removeAll(sent.toSet())
-            }
-            persistChannel.trySend(Unit)
-        }
-        return sent.size
-    }
-
     private fun writeSnapshotToDisk(file: File) {
-        val snapshot = synchronized(lock) { queue.toList() }
+        val snapshot = synchronized(lock) { history.sortedBy { it.timestampSec } }
         runCatching {
             val arr = JSONArray()
             snapshot.forEach { s ->
@@ -356,7 +410,7 @@ object LastFmOfflineBuffer {
                 tmp.delete()
             }
         }.onFailure { err ->
-            Log.w(TAG, "Failed to save offline scrobble queue: ${err.message}")
+            Log.w(TAG, "Failed to save local scrobble history: ${err.message}")
         }
     }
 
@@ -372,14 +426,14 @@ object LastFmOfflineBuffer {
                     val ts = o.optLong("ts", 0L)
                     if (artist.isNotBlank() && title.isNotBlank() && ts > 0L) {
                         val duplicate =
-                            queue.any {
+                            history.any {
                                 it.artist.equals(artist, ignoreCase = true) &&
                                     it.title.equals(title, ignoreCase = true) &&
-                                    abs(it.timestampSec - ts) < 30L
+                                    abs(it.timestampSec - ts) < 60L
                             }
                         if (!duplicate) {
-                            queue.add(
-                                PendingScrobble(
+                            history.add(
+                                LocalScrobble(
                                     artist = artist,
                                     title = title,
                                     album = o.optString("alb").takeIf { it.isNotBlank() },
@@ -390,9 +444,14 @@ object LastFmOfflineBuffer {
                         }
                     }
                 }
+                history.sortBy { it.timestampSec }
+                while (history.size > MAX_ITEMS) {
+                    history.removeAt(0)
+                }
+                _countFlow.value = history.size
             }
         }.onFailure { err ->
-            Log.w(TAG, "Failed to load offline scrobble queue: ${err.message}")
+            Log.w(TAG, "Failed to load local scrobble history: ${err.message}")
         }
     }
 }
@@ -440,7 +499,7 @@ object CustomMediaCacheManager {
 
     fun init(appContext: Context) {
         TrackBindingCache.init(appContext)
-        LastFmOfflineBuffer.init(appContext)
+        LocalScrobbleHistory.init(appContext)
         if (waveCacheDir != null && likedDownloadsDir != null) return
         val wDir = File(appContext.cacheDir, "custom_wave_cache").apply { mkdirs() }
         val lDir = File(appContext.filesDir, "custom_liked_downloads").apply { mkdirs() }

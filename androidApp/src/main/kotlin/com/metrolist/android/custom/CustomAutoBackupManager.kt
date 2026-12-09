@@ -2,6 +2,8 @@ package com.metrolist.android.custom
 
 import android.content.Context
 import android.util.Log
+import com.metrolist.android.BuildConfig
+import com.metrolist.shared.youtube.playback.PlaybackNetworkStateStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -18,8 +20,9 @@ data class AutoBackupInfo(
 )
 
 /**
- * Тихий автобэкап полного `.json`-профиля (ключи, лайки, вкус, источники, ЧС, цензура)
- * раз в 5 дней в приватную папку с ротацией последних 3 файлов.
+ * Тихий автобэкап полного `.json`-профиля (лайки, порядок, вкус, локальные скробблы, источники, ЧС, цензура)
+ * раз в 5 дней в приватную папку (ротация 3 файлов) и при включении — в личного Telegram-бота.
+ * Оба режима можно полностью отключить в настройках.
  */
 object CustomAutoBackupManager {
     private const val TAG = "CustomAutoBackup"
@@ -40,12 +43,6 @@ object CustomAutoBackupManager {
     ) {
         val ctx = appContext.applicationContext
         ioScope.launch {
-            val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val now = System.currentTimeMillis()
-            val last = prefs.getLong(KEY_LAST_BACKUP_MS, 0L)
-            if (now - last < AUTO_BACKUP_INTERVAL_MS && listBackups(ctx).isNotEmpty()) {
-                return@launch
-            }
             val cfg = configStore.current
             val hasMeaningfulData =
                 cfg.yandexToken.isNotBlank() ||
@@ -53,11 +50,61 @@ object CustomAutoBackupManager {
                     cfg.geminiApiKey.isNotBlank() ||
                     cfg.likedTracksBackup.isNotEmpty() ||
                     cfg.localArtistStats.isNotEmpty() ||
+                    LocalScrobbleHistory.count() > 0 ||
                     extraLikedIds.isNotEmpty()
             if (!hasMeaningfulData) return@launch
 
-            createBackupNow(ctx, configStore, extraLikedIds)
+            val now = System.currentTimeMillis()
+            if (cfg.autoBackupEnabled) {
+                val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val last = prefs.getLong(KEY_LAST_BACKUP_MS, 0L)
+                if (now - last >= AUTO_BACKUP_INTERVAL_MS || listBackups(ctx).isEmpty()) {
+                    createBackupNow(ctx, configStore, extraLikedIds)
+                }
+            }
+
+            val telegramReady =
+                cfg.telegramBackupEnabled &&
+                    cfg.telegramAutoBackupEnabled &&
+                    cfg.telegramBotToken.isNotBlank() &&
+                    cfg.telegramChatId.isNotBlank() &&
+                    PlaybackNetworkStateStore.current.connected
+            if (telegramReady && now - cfg.lastTelegramBackupMs >= AUTO_BACKUP_INTERVAL_MS) {
+                pushToTelegramNow(configStore = configStore, extraLikedIds = extraLikedIds)
+            }
         }
+    }
+
+    suspend fun pushToTelegramNow(
+        configStore: CustomConfigStore,
+        extraLikedIds: Set<String> = emptySet(),
+    ): Result<TelegramUploadResult> {
+        val cfg = configStore.current
+        if (!cfg.telegramBackupEnabled) {
+            return Result.failure(IllegalStateException("Копирование в Telegram отключено"))
+        }
+        val payload =
+            configStore.exportToJson(
+                extraLikedIds = extraLikedIds,
+                includeSecrets = cfg.telegramBackupIncludeTokens,
+            )
+        val likesCount = maxOf(cfg.likedTracksBackup.size, extraLikedIds.size)
+        val scrobblesCount = LocalScrobbleHistory.count()
+        return TelegramBackupClient
+            .uploadBackup(
+                botToken = cfg.telegramBotToken,
+                chatId = cfg.telegramChatId,
+                jsonPayload = payload,
+                likesCount = likesCount,
+                scrobblesCount = scrobblesCount,
+                appVersion = BuildConfig.VERSION_NAME,
+                includesTokens = cfg.telegramBackupIncludeTokens,
+            ).onSuccess { res ->
+                configStore.update { it.copy(lastTelegramBackupMs = System.currentTimeMillis()) }
+                Log.d(TAG, "Telegram backup uploaded: ${res.fileName} (${res.sizeBytes} bytes, pinned=${res.pinned})")
+            }.onFailure { err ->
+                Log.w(TAG, "Telegram backup failed: ${err.message}")
+            }
     }
 
     fun createBackupNow(

@@ -125,7 +125,6 @@ fun ArtistScreenHost(
         Settings.shared.lastResolvedContentLanguage,
     ) {
         viewModel.shared.refreshAppleMusicArtwork()
-        viewModel.shared.refreshLastFmForLanguage()
     }
 
     val playbackErrorText = stringResource(Res.string.error_occurred)
@@ -275,8 +274,8 @@ fun ArtistScreenHost(
             }
         },
         onUnblockClick = { displayArtist?.let { BlockedContent.unblockArtist(it.id) } },
-        description = displayArtist?.description?.takeIf(String::isNotBlank) ?: uiState.lastFmBio,
-        aboutImageUrl = uiState.lastFmPhotoUrl ?: info?.thumbnail ?: info?.banner,
+        description = displayArtist?.description?.takeIf(String::isNotBlank),
+        aboutImageUrl = info?.thumbnail ?: info?.banner,
         onAboutClick = { info?.let { onNavigateToAboutArtist(it) } },
         headerVideoLayer =
             uiState.appleMusicVideoUrl
@@ -329,7 +328,7 @@ fun ArtistScreenHost(
             }
             PopupContent(menuArtist.takeIf { showArtistMenu }) { displayArtist ->
                 ArtistMenu(
-                    artist = displayArtist.copy(description = displayArtist.description?.takeIf(String::isNotBlank) ?: uiState.lastFmBio),
+                    artist = displayArtist,
                     onDismiss = { showArtistMenu = false },
                     onShuffle = { playArtistSongs(true) },
                     onShare = {

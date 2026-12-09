@@ -123,7 +123,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -142,10 +141,8 @@ import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
 import com.metrolist.android.playback.PlayerConnection
 import com.metrolist.android.playback.SmartLoudnessController
-import com.metrolist.shared.api.lastfm.LastFM
 import com.metrolist.shared.model.SearchFilter
 import com.metrolist.shared.model.SongItem
-import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.state.GlobalYouTubeRepository
 import com.metrolist.shared.state.SongLikeState
 import com.metrolist.shared.youtube.playback.PlaybackNetworkStateStore
@@ -165,10 +162,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
-import java.io.OutputStreamWriter
-import java.net.HttpURLConnection
-import java.net.URL
 import java.net.URLDecoder
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -223,7 +216,7 @@ private const val VK_WEB_LOGIN_URL = "https://m.vk.ru/audio"
 private const val YANDEX_OAUTH_URL =
     "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d"
 private const val GEMINI_AI_STUDIO_URL = "https://aistudio.google.com/apikey"
-private const val LASTFM_API_CREATE_URL = "https://www.last.fm/api/account/create"
+private const val TELEGRAM_BOTFATHER_URL = "https://t.me/BotFather"
 
 private const val FALLBACK_MOBILE_CHROME_UA =
     "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
@@ -278,275 +271,6 @@ private fun cleanChromeUserAgent(context: Context): String =
         .replace("Version/4.0 ", "")
         .trim()
         .ifBlank { FALLBACK_MOBILE_CHROME_UA }
-
-private suspend fun authenticateLastFmMobileSession(
-    apiKey: String,
-    secret: String,
-    username: String,
-    password: String,
-): Result<Pair<String, String>> =
-    withContext(Dispatchers.IO) {
-        try {
-            val sigRaw = "api_key${apiKey}methodauth.getMobileSessionpassword${password}username${username}$secret"
-            val apiSig = CustomHttp.md5Hex(sigRaw)
-            val body =
-                "method=auth.getMobileSession" +
-                    "&username=${CustomHttp.urlEncode(username)}" +
-                    "&password=${CustomHttp.urlEncode(password)}" +
-                    "&api_key=${CustomHttp.urlEncode(apiKey)}" +
-                    "&api_sig=$apiSig" +
-                    "&format=json"
-
-            val conn = (URL("https://ws.audioscrobbler.com/2.0/").openConnection() as HttpURLConnection)
-            val responseText =
-                try {
-                    conn.requestMethod = "POST"
-                    conn.connectTimeout = 10_000
-                    conn.readTimeout = 12_000
-                    conn.doOutput = true
-                    conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-                    OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-                        writer.write(body)
-                        writer.flush()
-                    }
-                    val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
-                    stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-                } finally {
-                    conn.disconnect()
-                }
-
-            val root = JSONObject(responseText)
-            if (root.has("error")) {
-                val code = root.optInt("error", -1)
-                val msg = root.optString("message").ifBlank { "Ошибка Last.fm #$code" }
-                return@withContext Result.failure(IllegalStateException(msg))
-            }
-            val sessionObj = root.optJSONObject("session")
-            val sessionKey = sessionObj?.optString("key")?.trim().orEmpty()
-            val resolvedName = sessionObj?.optString("name")?.trim().orEmpty().ifBlank { username }
-            if (sessionKey.isBlank()) {
-                return@withContext Result.failure(IllegalStateException("Last.fm не вернул ключ сессии"))
-            }
-            Result.success(resolvedName to sessionKey)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Result.failure(IllegalStateException(e.message ?: "Ошибка сети при входе в Last.fm"))
-        }
-    }
-
-@Composable
-fun LastFmLoginDialog(
-    configStore: CustomConfigStore,
-    onDismiss: () -> Unit,
-    onSuccess: (username: String) -> Unit = {},
-) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val cfg by configStore.config.collectAsState()
-
-    var apiKey by remember(cfg.lastFmApiKey) { mutableStateOf(cfg.lastFmApiKey) }
-    var secret by remember(cfg.lastFmSecret) { mutableStateOf(cfg.lastFmSecret) }
-    var username by remember(cfg.lastFmUsername) {
-        mutableStateOf(cfg.lastFmUsername.ifBlank { Settings.shared.lastFmUsername })
-    }
-    var password by remember { mutableStateOf("") }
-    var isLoading by remember { mutableStateOf(false) }
-    var errorText by remember { mutableStateOf<String?>(null) }
-
-    val isConnected = Settings.shared.lastFmSession.isNotBlank() || Settings.shared.lastFmUsername.isNotBlank()
-
-    fun readClipboard(): String {
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        return cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
-    }
-
-    Dialog(onDismissRequest = { if (!isLoading) onDismiss() }) {
-        Surface(
-            shape = RoundedCornerShape(28.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            tonalElevation = 6.dp,
-            modifier = Modifier.fillMaxWidth().widthIn(max = 380.dp),
-        ) {
-            Column(
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .verticalScroll(rememberScrollState())
-                        .padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text(
-                    text = "Вход в Last.fm",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    text = "Нужен API-ключ с сайта last.fm (создаётся бесплатно за минуту), логин и пароль для скробблинга и профиля.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-
-                OutlinedButton(
-                    onClick = {
-                        runCatching {
-                            context.startActivity(
-                                Intent(Intent.ACTION_VIEW, Uri.parse(LASTFM_API_CREATE_URL))
-                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                            )
-                        }.onFailure {
-                            Toast.makeText(context, "Не удалось открыть браузер", Toast.LENGTH_SHORT).show()
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("Получить API-ключ на last.fm")
-                }
-
-                OutlinedTextField(
-                    value = apiKey,
-                    onValueChange = {
-                        apiKey = it
-                        errorText = null
-                    },
-                    label = { Text("API Key") },
-                    singleLine = true,
-                    trailingIcon = {
-                        TextButton(onClick = {
-                            val clip = readClipboard()
-                            if (clip.isNotBlank()) apiKey = clip
-                        }) { Text("Вставить") }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                OutlinedTextField(
-                    value = secret,
-                    onValueChange = {
-                        secret = it
-                        errorText = null
-                    },
-                    label = { Text("Shared Secret") },
-                    singleLine = true,
-                    trailingIcon = {
-                        TextButton(onClick = {
-                            val clip = readClipboard()
-                            if (clip.isNotBlank()) secret = clip
-                        }) { Text("Вставить") }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                OutlinedTextField(
-                    value = username,
-                    onValueChange = {
-                        username = it
-                        errorText = null
-                    },
-                    label = { Text("Имя пользователя Last.fm") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = {
-                        password = it
-                        errorText = null
-                    },
-                    label = { Text("Пароль") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                if (!errorText.isNullOrBlank()) {
-                    Text(
-                        text = errorText.orEmpty(),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (isConnected) {
-                        TextButton(
-                            enabled = !isLoading,
-                            onClick = {
-                                Settings.shared.lastFmSession = ""
-                                Settings.shared.lastFmUsername = ""
-                                Settings.shared.lastFmEnabled = false
-                                Settings.shared.lastFmActivityEnabled = false
-                                Settings.shared.lastFmSessionExpired = false
-                                configStore.update { it.copy(lastFmUsername = "") }
-                                onDismiss()
-                            },
-                        ) {
-                            Text("Выйти", color = MaterialTheme.colorScheme.error)
-                        }
-                    }
-                    Spacer(modifier = Modifier.weight(1f))
-                    TextButton(enabled = !isLoading, onClick = onDismiss) {
-                        Text("Отмена")
-                    }
-                    Button(
-                        enabled = !isLoading,
-                        onClick = {
-                            val k = apiKey.trim()
-                            val s = secret.trim()
-                            val u = username.trim()
-                            val p = password
-                            if (k.isBlank() || s.isBlank()) {
-                                errorText = "Укажи API Key и Shared Secret с сайта last.fm"
-                                return@Button
-                            }
-                            if (u.isBlank() || p.isBlank()) {
-                                errorText = "Введи логин и пароль Last.fm"
-                                return@Button
-                            }
-                            isLoading = true
-                            errorText = null
-                            scope.launch {
-                                val res = authenticateLastFmMobileSession(k, s, u, p)
-                                isLoading = false
-                                res.onSuccess { (resolvedUser, sessionKey) ->
-                                    LastFM.initialize(k, s)
-                                    Settings.shared.lastFmUsername = resolvedUser
-                                    Settings.shared.lastFmSession = sessionKey
-                                    Settings.shared.lastFmEnabled = true
-                                    Settings.shared.lastFmActivityEnabled = true
-                                    Settings.shared.lastFmSessionExpired = false
-                                    configStore.update {
-                                        it.copy(
-                                            lastFmApiKey = k,
-                                            lastFmSecret = s,
-                                            lastFmUsername = resolvedUser,
-                                        )
-                                    }
-                                    Toast.makeText(context, "Last.fm подключён ($resolvedUser)", Toast.LENGTH_SHORT).show()
-                                    onSuccess(resolvedUser)
-                                    onDismiss()
-                                }.onFailure { err ->
-                                    errorText = err.message ?: "Не удалось войти в Last.fm"
-                                }
-                            }
-                        },
-                    ) {
-                        if (isLoading) {
-                            CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
-                        } else {
-                            Text("Войти")
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
 
 object CustomAuthWebViewHelper {
     @Volatile
@@ -3034,9 +2758,7 @@ fun CustomEngineSettingsContent(
     @Suppress("UNUSED_PARAMETER") onOpenClassicHome: () -> Unit = {},
     @Suppress("UNUSED_PARAMETER") onRefreshWave: (() -> Unit)? = null,
     isYouTubeLoggedIn: Boolean = false,
-    @Suppress("UNUSED_PARAMETER") isLastFmLoggedIn: Boolean = false,
     onOpenYouTubeLogin: (() -> Unit)? = null,
-    @Suppress("UNUSED_PARAMETER") onOpenLastFmLogin: (() -> Unit)? = null,
     bottomPadding: Dp = 0.dp,
     showTitleHeader: Boolean = true,
 ) {
@@ -3050,6 +2772,7 @@ fun CustomEngineSettingsContent(
     val cacheStats by CustomMediaCacheManager.stats.collectAsState()
     val smartLoudnessEnabled by SmartLoudnessController.enabled.collectAsState()
     val likedIds by SongLikeState.likedSongIdsForDisplay.collectAsState(initial = SongLikeState.likedSongIds)
+    val scrobblesCount by LocalScrobbleHistory.countFlow.collectAsState()
     val catalogProvider = remember(configStore) { CustomCatalogProvider(configStore) }
 
     var autoBackups by remember { mutableStateOf<List<AutoBackupInfo>>(emptyList()) }
@@ -3075,20 +2798,13 @@ fun CustomEngineSettingsContent(
     var showImportSheet by remember { mutableStateOf(false) }
     var showLogsSheet by remember { mutableStateOf(false) }
     var showCleanupSheet by remember { mutableStateOf(false) }
-    var showLastFmDialog by remember { mutableStateOf(false) }
+    var showTelegramBackupSheet by remember { mutableStateOf(false) }
     var activeOAuthProvider by remember { mutableStateOf<OAuthProvider?>(null) }
 
     var importSyncLimit by remember { mutableIntStateOf(100) }
     var importProgressText by remember { mutableStateOf<String?>(null) }
     var importJob by remember { mutableStateOf<Job?>(null) }
     val isImporting = importJob != null
-
-    val lastFmConnected =
-        Settings.shared.lastFmSession.isNotBlank() ||
-            Settings.shared.lastFmUsername.isNotBlank() ||
-            cfg.lastFmUsername.isNotBlank()
-    val lastFmDisplayUser =
-        cfg.lastFmUsername.ifBlank { Settings.shared.lastFmUsername }.trim()
 
     fun persistInputs() {
         val cleanYandex = CustomAuthWebViewHelper.extractOrCleanToken(yandexInput) ?: yandexInput.trim()
@@ -3154,6 +2870,79 @@ fun CustomEngineSettingsContent(
             }
         }
 
+    suspend fun restoreBackupPayload(
+        raw: String,
+        sourceLabel: String,
+    ): Boolean {
+        val result = configStore.importFromJson(raw)
+        val imported =
+            result.getOrElse { err ->
+                statusMessage = "Ошибка бэкапа ($sourceLabel): ${err.message}"
+                return false
+            }
+        yandexInput = imported.yandexToken
+        vkInput = imported.vkToken
+        geminiKeyInput = imported.geminiApiKey
+
+        val toRestore =
+            imported.likedTracksBackup
+                .filter { it.title.isNotBlank() && it.id !in SongLikeState.likedSongIds }
+                .take(200)
+        if (toRestore.isEmpty()) {
+            statusMessage = "Бэкап загружен ($sourceLabel)"
+        } else {
+            statusMessage = "Бэкап загружен ($sourceLabel), восстанавливаю лайки (${toRestore.size})…"
+            val restoredCount =
+                withContext(Dispatchers.IO) {
+                    var ok = 0
+                    for (entry in toRestore.asReversed()) {
+                        val found =
+                            try {
+                                val q = listOf(entry.artist, entry.title).filter { it.isNotBlank() }.joinToString(" ")
+                                val page =
+                                    GlobalYouTubeRepository.instance.searchFiltered(
+                                        query = q,
+                                        filter = SearchFilter.SONG,
+                                        allowOfflineFallback = false,
+                                    )
+                                val songs = page.items.filterIsInstance<SongItem>().filter { !it.isUnavailable }
+                                songs.firstOrNull { entry.id.isNotBlank() && it.id == entry.id }
+                                    ?: songs
+                                        .mapNotNull { cand ->
+                                            val candArt = cand.artists.joinToString(", ") { it.name }.trim()
+                                            val score =
+                                                TrackMatcher.matchScore(
+                                                    targetArtist = entry.artist,
+                                                    targetTitle = entry.title,
+                                                    targetDurationSec = null,
+                                                    candidateArtist = candArt,
+                                                    candidateTitle = cand.title,
+                                                    candidateDurationSec = cand.duration,
+                                                )
+                                            if (score >= 55) cand to score else null
+                                        }.maxByOrNull { it.second }
+                                        ?.first
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                null
+                            }
+                        if (found != null && found.id !in SongLikeState.likedSongIds) {
+                            withContext(Dispatchers.Main) {
+                                if (found.id !in SongLikeState.likedSongIds) {
+                                    SongLikeState.toggleLike(found)
+                                }
+                            }
+                            ok += 1
+                        }
+                    }
+                    ok
+                }
+            statusMessage = "Бэкап загружен ($sourceLabel), восстановлено лайков: $restoredCount"
+        }
+        return true
+    }
+
     val importFileLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri == null) return@rememberLauncherForActivityResult
@@ -3161,8 +2950,10 @@ fun CustomEngineSettingsContent(
                 val readResult =
                     withContext(Dispatchers.IO) {
                         runCatching {
-                            context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                                ?: error("Не удалось прочитать файл")
+                            val bytes =
+                                context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                                    ?: error("Не удалось прочитать файл")
+                            TelegramBackupClient.decodeBackupBytes(bytes)
                         }
                     }
                 val raw =
@@ -3170,72 +2961,7 @@ fun CustomEngineSettingsContent(
                         statusMessage = "Ошибка чтения файла: ${err.message}"
                         return@launch
                     }
-                configStore
-                    .importFromJson(raw)
-                    .onSuccess { imported ->
-                        yandexInput = imported.yandexToken
-                        vkInput = imported.vkToken
-                        geminiKeyInput = imported.geminiApiKey
-
-                        val toRestore =
-                            imported.likedTracksBackup
-                                .filter { it.title.isNotBlank() && it.id !in SongLikeState.likedSongIds }
-                                .take(200)
-                        if (toRestore.isEmpty()) {
-                            statusMessage = "Бэкап загружен"
-                        } else {
-                            statusMessage = "Бэкап загружен, восстанавливаю лайки (${toRestore.size})…"
-                            val restoredCount =
-                                withContext(Dispatchers.IO) {
-                                    var ok = 0
-                                    for (entry in toRestore.asReversed()) {
-                                        val found =
-                                            try {
-                                                val q = listOf(entry.artist, entry.title).filter { it.isNotBlank() }.joinToString(" ")
-                                                val page =
-                                                    GlobalYouTubeRepository.instance.searchFiltered(
-                                                        query = q,
-                                                        filter = SearchFilter.SONG,
-                                                        allowOfflineFallback = false,
-                                                    )
-                                                val songs = page.items.filterIsInstance<SongItem>().filter { !it.isUnavailable }
-                                                songs.firstOrNull { entry.id.isNotBlank() && it.id == entry.id }
-                                                    ?: songs
-                                                        .mapNotNull { cand ->
-                                                            val candArt = cand.artists.joinToString(", ") { it.name }.trim()
-                                                            val score =
-                                                                TrackMatcher.matchScore(
-                                                                    targetArtist = entry.artist,
-                                                                    targetTitle = entry.title,
-                                                                    targetDurationSec = null,
-                                                                    candidateArtist = candArt,
-                                                                    candidateTitle = cand.title,
-                                                                    candidateDurationSec = cand.duration,
-                                                                )
-                                                            if (score >= 55) cand to score else null
-                                                        }.maxByOrNull { it.second }
-                                                        ?.first
-                                            } catch (e: CancellationException) {
-                                                throw e
-                                            } catch (_: Exception) {
-                                                null
-                                            }
-                                        if (found != null && found.id !in SongLikeState.likedSongIds) {
-                                            withContext(Dispatchers.Main) {
-                                                if (found.id !in SongLikeState.likedSongIds) {
-                                                    SongLikeState.toggleLike(found)
-                                                }
-                                            }
-                                            ok += 1
-                                        }
-                                    }
-                                    ok
-                                }
-                            statusMessage = "Бэкап загружен, восстановлено лайков: $restoredCount"
-                        }
-                    }.onFailure { err ->
-                        statusMessage = "Ошибка JSON: ${err.message}"
-                    }
+                restoreBackupPayload(raw, "файл")
             }
         }
 
@@ -3337,23 +3063,6 @@ fun CustomEngineSettingsContent(
                             ),
                         )
                     }
-                    add(
-                        Material3SettingsItem(
-                            icon = MetrolistIcons.Outlined.BarChart,
-                            title = { Text("Last.fm") },
-                            description = {
-                                Text(
-                                    if (lastFmConnected) {
-                                        if (lastFmDisplayUser.isNotBlank()) "Подключён ($lastFmDisplayUser)" else "Подключён"
-                                    } else {
-                                        "Скробблинг и граф похожих артистов"
-                                    },
-                                )
-                            },
-                            trailingContent = { ValuePillBadge(if (lastFmConnected) "Настроить" else "Войти") },
-                            onClick = { showLastFmDialog = true },
-                        ),
-                    )
                     add(
                         Material3SettingsItem(
                             icon = MetrolistIcons.Outlined.AutoAwesome,
@@ -3689,13 +3398,26 @@ fun CustomEngineSettingsContent(
                 },
         )
 
-        // 5. Полный бэкап (.json)
+        // 5. Полный бэкап (.json / Telegram)
+        val backupDateFmt = remember { SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()) }
         val autoBackupDesc =
-            if (latestAutoBackup != null) {
-                val dateFmt = SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault())
-                "Последний: ${dateFmt.format(Date(latestAutoBackup.timestampMs))} • копий: ${autoBackups.size}"
-            } else {
-                "Создаётся тихо раз в 5 дней (хранятся 3 копии)"
+            when {
+                !cfg.autoBackupEnabled -> "Отключено — фоновые копии на устройство не создаются"
+                latestAutoBackup != null ->
+                    "Последний: ${backupDateFmt.format(Date(latestAutoBackup.timestampMs))} • копий: ${autoBackups.size}"
+                else -> "Создаётся тихо раз в 5 дней (хранятся 3 копии)"
+            }
+        val telegramConfigured = cfg.telegramBotToken.isNotBlank() && cfg.telegramChatId.isNotBlank()
+        val telegramBackupDesc =
+            when {
+                !cfg.telegramBackupEnabled -> "Отключено — данные не отправляются в Telegram"
+                !telegramConfigured -> "Укажи Bot Token из @BotFather и определи Chat ID"
+                cfg.lastTelegramBackupMs > 0L -> {
+                    val mode = if (cfg.telegramAutoBackupEnabled) "авто раз в 5 дн." else "вручную"
+                    "Подключён ($mode) • ${backupDateFmt.format(Date(cfg.lastTelegramBackupMs))}"
+                }
+                cfg.telegramAutoBackupEnabled -> "Подключён • автоотправка раз в 5 дней"
+                else -> "Подключён • отправка только вручную"
             }
         Material3SettingsGroup(
             title = "Бэкап профиля (.json)",
@@ -3703,9 +3425,26 @@ fun CustomEngineSettingsContent(
                 buildList {
                     add(
                         Material3SettingsItem(
+                            icon = MetrolistIcons.Outlined.CloudUpload,
+                            title = { Text("Бэкап в Telegram-бота") },
+                            description = { Text(telegramBackupDesc) },
+                            trailingContent = {
+                                ValuePillBadge(
+                                    when {
+                                        !cfg.telegramBackupEnabled -> "Выкл"
+                                        telegramConfigured -> "Открыть"
+                                        else -> "Настроить"
+                                    },
+                                )
+                            },
+                            onClick = { showTelegramBackupSheet = true },
+                        ),
+                    )
+                    add(
+                        Material3SettingsItem(
                             icon = MetrolistIcons.Outlined.Download,
                             title = { Text("Сохранить бэкап в файл") },
-                            description = { Text("Ключи, лайки, вкус, источники, ЧС и кэш цензуры") },
+                            description = { Text("Лайки, скробблы ($scrobblesCount), вкус, ключи, ЧС и кэш цензуры") },
                             onClick = {
                                 persistInputs()
                                 exportFileLauncher.launch("metrolist_backup.json")
@@ -3716,9 +3455,9 @@ fun CustomEngineSettingsContent(
                         Material3SettingsItem(
                             icon = MetrolistIcons.Outlined.SettingsBackupRestore,
                             title = { Text("Загрузить бэкап из файла") },
-                            description = { Text("Восстановить настройки и лайки из .json") },
+                            description = { Text("Восстановить настройки, лайки и скробблы из .json / .json.gz") },
                             onClick = {
-                                importFileLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                                importFileLauncher.launch(arrayOf("application/json", "application/gzip", "text/plain", "*/*"))
                             },
                         ),
                     )
@@ -3742,8 +3481,26 @@ fun CustomEngineSettingsContent(
                     add(
                         Material3SettingsItem(
                             icon = MetrolistIcons.Outlined.SettingsBackupRestore,
-                            title = { Text("Тихий автобэкап") },
+                            title = { Text("Тихий автобэкап на устройство") },
                             description = { Text(autoBackupDesc) },
+                            trailingContent = {
+                                ExpressiveSwitch(
+                                    checked = cfg.autoBackupEnabled,
+                                    onCheckedChange = { enabled ->
+                                        configStore.update { it.copy(autoBackupEnabled = enabled) }
+                                    },
+                                )
+                            },
+                            onClick = {
+                                configStore.update { it.copy(autoBackupEnabled = !it.autoBackupEnabled) }
+                            },
+                        ),
+                    )
+                    add(
+                        Material3SettingsItem(
+                            icon = MetrolistIcons.Outlined.Backup,
+                            title = { Text("Создать локальную копию сейчас") },
+                            description = { Text("Сохранить снапшот в приватную папку приложения") },
                             trailingContent = { ValuePillBadge("Сейчас") },
                             onClick = {
                                 persistInputs()
@@ -3777,16 +3534,7 @@ fun CustomEngineSettingsContent(
                                             statusMessage = "Автобэкап не найден"
                                             return@launch
                                         }
-                                        configStore
-                                            .importFromJson(raw)
-                                            .onSuccess { imported ->
-                                                yandexInput = imported.yandexToken
-                                                vkInput = imported.vkToken
-                                                geminiKeyInput = imported.geminiApiKey
-                                                statusMessage = "Восстановлено из автобэкапа (${latestAutoBackup.fileName})"
-                                            }.onFailure { err ->
-                                                statusMessage = "Ошибка автобэкапа: ${err.message}"
-                                            }
+                                        restoreBackupPayload(raw, latestAutoBackup.fileName)
                                     }
                                 },
                             ),
@@ -4246,12 +3994,281 @@ fun CustomEngineSettingsContent(
         }
     }
 
-    if (showLastFmDialog) {
-        LastFmLoginDialog(
-            configStore = configStore,
-            onDismiss = { showLastFmDialog = false },
-            onSuccess = { user -> statusMessage = "Last.fm подключён ($user)" },
-        )
+    if (showTelegramBackupSheet) {
+        val sheetState =
+            rememberModalSheetState(
+                initialValue = SheetValue.Hidden,
+                enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+            )
+        var tgTokenInput by remember(cfg.telegramBotToken) { mutableStateOf(cfg.telegramBotToken) }
+        var tgChatIdInput by remember(cfg.telegramChatId) { mutableStateOf(cfg.telegramChatId) }
+        var tgBusy by remember { mutableStateOf(false) }
+        var tgSheetStatus by remember { mutableStateOf<String?>(null) }
+
+        fun saveTelegramInputs() {
+            configStore.update {
+                it.copy(
+                    telegramBotToken = tgTokenInput.trim(),
+                    telegramChatId = tgChatIdInput.trim(),
+                )
+            }
+        }
+
+        fun readClipboardText(): String {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            return cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+        }
+
+        AdaptiveModalBottomSheet(
+            onDismissRequest = {
+                if (!tgBusy) {
+                    saveTelegramInputs()
+                    showTelegramBackupSheet = false
+                }
+            },
+            sheetState = sheetState,
+        ) {
+            Column(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "Бэкап в Telegram-бота",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "Свой бот в @BotFather хранит сжатый .json.gz (лайки, порядок, вкус, скробблы) и закрепляет последний файл в чате для восстановления в 1 клик.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                Material3SettingsGroup(
+                    horizontalPadding = 0.dp,
+                    items =
+                        listOf(
+                            Material3SettingsItem(
+                                title = { Text("Копирование в Telegram") },
+                                description = { Text("Можно полностью отключить отправку копий в Telegram") },
+                                trailingContent = {
+                                    ExpressiveSwitch(
+                                        checked = cfg.telegramBackupEnabled,
+                                        onCheckedChange = { enabled ->
+                                            saveTelegramInputs()
+                                            configStore.update { it.copy(telegramBackupEnabled = enabled) }
+                                        },
+                                    )
+                                },
+                                onClick = {
+                                    saveTelegramInputs()
+                                    configStore.update { it.copy(telegramBackupEnabled = !it.telegramBackupEnabled) }
+                                },
+                            ),
+                            Material3SettingsItem(
+                                title = { Text("Автоотправка раз в 5 дней") },
+                                description = { Text("Выключи, чтобы отправлять бэкап только кнопкой вручную") },
+                                enabled = cfg.telegramBackupEnabled,
+                                trailingContent = {
+                                    ExpressiveSwitch(
+                                        checked = cfg.telegramAutoBackupEnabled,
+                                        onCheckedChange = { enabled ->
+                                            saveTelegramInputs()
+                                            configStore.update { it.copy(telegramAutoBackupEnabled = enabled) }
+                                        },
+                                    )
+                                },
+                                onClick = {
+                                    if (cfg.telegramBackupEnabled) {
+                                        saveTelegramInputs()
+                                        configStore.update { it.copy(telegramAutoBackupEnabled = !it.telegramAutoBackupEnabled) }
+                                    }
+                                },
+                            ),
+                            Material3SettingsItem(
+                                title = { Text("Включать токены сервисов") },
+                                description = { Text("Если выключено — токены VK, Яндекса, Gemini и бота не уходят в чат") },
+                                enabled = cfg.telegramBackupEnabled,
+                                trailingContent = {
+                                    ExpressiveSwitch(
+                                        checked = cfg.telegramBackupIncludeTokens,
+                                        onCheckedChange = { enabled ->
+                                            saveTelegramInputs()
+                                            configStore.update { it.copy(telegramBackupIncludeTokens = enabled) }
+                                        },
+                                    )
+                                },
+                                onClick = {
+                                    if (cfg.telegramBackupEnabled) {
+                                        saveTelegramInputs()
+                                        configStore.update { it.copy(telegramBackupIncludeTokens = !it.telegramBackupIncludeTokens) }
+                                    }
+                                },
+                            ),
+                        ),
+                )
+
+                OutlinedButton(
+                    onClick = {
+                        runCatching {
+                            context.startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse(TELEGRAM_BOTFATHER_URL))
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                            )
+                        }.onFailure {
+                            Toast.makeText(context, "Не удалось открыть Telegram", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Создать бота в @BotFather")
+                }
+
+                OutlinedTextField(
+                    value = tgTokenInput,
+                    onValueChange = { tgTokenInput = it },
+                    label = { Text("Bot Token") },
+                    placeholder = { Text("123456:ABC-DEF...") },
+                    singleLine = true,
+                    trailingIcon = {
+                        TextButton(onClick = {
+                            val clip = readClipboardText()
+                            if (clip.isNotBlank()) tgTokenInput = clip
+                        }) { Text("Вставить") }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                OutlinedTextField(
+                    value = tgChatIdInput,
+                    onValueChange = { tgChatIdInput = it },
+                    label = { Text("Chat ID (личка с ботом или приватный канал)") },
+                    placeholder = { Text("Например: 123456789 или -100...") },
+                    singleLine = true,
+                    trailingIcon = {
+                        TextButton(
+                            enabled = !tgBusy,
+                            onClick = {
+                                val token = tgTokenInput.trim()
+                                if (token.isBlank()) {
+                                    tgSheetStatus = "Сначала вставь Bot Token"
+                                    return@TextButton
+                                }
+                                tgBusy = true
+                                tgSheetStatus = "Ищу последний чат с ботом…"
+                                scope.launch {
+                                    val res = TelegramBackupClient.detectChatId(token)
+                                    tgBusy = false
+                                    res.onSuccess { chat ->
+                                        tgChatIdInput = chat.chatId
+                                        configStore.update {
+                                            it.copy(
+                                                telegramBotToken = token,
+                                                telegramChatId = chat.chatId,
+                                            )
+                                        }
+                                        tgSheetStatus = "Чат найден: ${chat.title} (${chat.chatId})"
+                                    }.onFailure { err ->
+                                        tgSheetStatus = err.message ?: "Не удалось определить чат"
+                                    }
+                                }
+                            },
+                        ) { Text("Найти чат") }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                if (!tgSheetStatus.isNullOrBlank()) {
+                    Text(
+                        text = tgSheetStatus.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        enabled = !tgBusy && cfg.telegramBackupEnabled,
+                        onClick = {
+                            persistInputs()
+                            saveTelegramInputs()
+                            val likedSnapshot = SongLikeState.likedSongIds
+                            tgBusy = true
+                            tgSheetStatus = "Отправляю бэкап в Telegram…"
+                            scope.launch {
+                                val res =
+                                    CustomAutoBackupManager.pushToTelegramNow(
+                                        configStore = configStore,
+                                        extraLikedIds = likedSnapshot,
+                                    )
+                                tgBusy = false
+                                res.onSuccess { up ->
+                                    val kb = (up.sizeBytes / 1024.0).coerceAtLeast(0.1)
+                                    val pinText = if (up.pinned) "закреплён" else "без закрепления"
+                                    val msg = String.format(Locale.US, "Отправлено в Telegram (%.1f КБ, %s)", kb, pinText)
+                                    tgSheetStatus = msg
+                                    statusMessage = msg
+                                }.onFailure { err ->
+                                    tgSheetStatus = "Ошибка: ${err.message}"
+                                }
+                            }
+                        },
+                    ) {
+                        if (tgBusy) {
+                            CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                        } else {
+                            Text("Отправить сейчас")
+                        }
+                    }
+
+                    OutlinedButton(
+                        enabled = !tgBusy,
+                        onClick = {
+                            saveTelegramInputs()
+                            val token = tgTokenInput.trim()
+                            val chatId = tgChatIdInput.trim()
+                            tgBusy = true
+                            tgSheetStatus = "Скачиваю последний закреплённый бэкап…"
+                            scope.launch {
+                                val dl = TelegramBackupClient.downloadLatestBackup(token, chatId)
+                                dl.onSuccess { res ->
+                                    val ok = restoreBackupPayload(res.rawJson, "Telegram: ${res.fileName}")
+                                    tgBusy = false
+                                    if (ok) {
+                                        tgSheetStatus = "Восстановлено из ${res.fileName}"
+                                        showTelegramBackupSheet = false
+                                    } else {
+                                        tgSheetStatus = statusMessage ?: "Ошибка восстановления"
+                                    }
+                                }.onFailure { err ->
+                                    tgBusy = false
+                                    tgSheetStatus = "Ошибка: ${err.message}"
+                                }
+                            }
+                        },
+                    ) {
+                        Text("Восстановить из Telegram")
+                    }
+
+                    TextButton(
+                        enabled = !tgBusy,
+                        onClick = {
+                            saveTelegramInputs()
+                            showTelegramBackupSheet = false
+                        },
+                    ) {
+                        Text("Готово")
+                    }
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+            }
+        }
     }
 
     activeOAuthProvider?.let { provider ->

@@ -126,7 +126,7 @@ val appModule =
         single { GeminiClient(get()) }
 
         // Инициализируем при старте, чтобы фоновый запуск (Bluetooth / Android Auto / виджет) всегда видел волну
-        single(createdAtStart = true) { AiWaveEngine(get(), get()) }
+        single(createdAtStart = true) { AiWaveEngine(get(), get(), get(), get()) }
 
         single<StreamResolver> {
             val baseResolver =
