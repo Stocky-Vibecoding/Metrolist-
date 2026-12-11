@@ -206,6 +206,7 @@ enum class PlaylistSortType {
 }
 
 val LibraryGridColumnsKey = "library_grid_columns"
+val AudioOffloadFailedBuildKey = "audioOffloadFailedBuild"
 val LibraryPinchColumnsKey = "library_pinch_columns"
 val LikedSongSortKey = "likedSongSort"
 val LikedSongSortDirectionKey = "likedSongSortDirection"
