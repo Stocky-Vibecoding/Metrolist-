@@ -2434,6 +2434,7 @@
     <string name="about_play_favorite_song">Хотите включить их любимую песню?</string>
     <string name="recognition_match_found">Найдено совпадение</string>
     <string name="recognition_listening_hint">Поднесите телефон к источнику музыки</string>
+    <string name="recognition_listening_internal_hint">Слушаю звук на устройстве</string>
     <string name="no_recognized_songs_hint">Здесь будут отображаться песни, которые вы распознаете.</string>
     <string name="recognition_history_earlier">Ранее</string>
     <string name="recognition_no_match_message">Нам не удалось определить эту песню.</string>
