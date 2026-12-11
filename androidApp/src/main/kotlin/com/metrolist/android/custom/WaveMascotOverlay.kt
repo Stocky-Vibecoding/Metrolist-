@@ -212,7 +212,7 @@ private object WaveRoadWarmupRunner {
     }
 }
 
-private const val VK_WEB_LOGIN_URL = "https://m.vk.ru/audio"
+private const val VK_WEB_LOGIN_URL = "https://m.vk.ru/login"
 private const val YANDEX_OAUTH_URL =
     "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d"
 private const val GEMINI_AI_STUDIO_URL = "https://aistudio.google.com/apikey"
@@ -271,6 +271,17 @@ private fun cleanChromeUserAgent(context: Context): String =
         .replace("Version/4.0 ", "")
         .trim()
         .ifBlank { FALLBACK_MOBILE_CHROME_UA }
+
+private fun extractIntentFallbackUrl(intentUri: String): String? {
+    val marker = "S.browser_fallback_url="
+    val idx = intentUri.indexOf(marker)
+    if (idx < 0) return null
+    val encoded = intentUri.substring(idx + marker.length).substringBefore(';').trim()
+    if (encoded.isBlank()) return null
+    return runCatching { URLDecoder.decode(encoded, "UTF-8") }.getOrNull()?.takeIf {
+        it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
+    }
+}
 
 object CustomAuthWebViewHelper {
     @Volatile
@@ -375,8 +386,18 @@ private fun ServiceOAuthWebViewDialog(
             } else {
                 statusHint = null
                 if (manual) {
-                    errorMessage = "Не удалось получить web_token — убедись, что страница аудио открылась (и без VPN)"
+                    errorMessage = "Не удалось получить web_token — убедись, что вход выполнен (и VPN выключен)"
                 }
+            }
+        }
+    }
+
+    LaunchedEffect(provider) {
+        if (provider != OAuthProvider.VK) return@LaunchedEffect
+        while (!delivered) {
+            delay(2_500L)
+            if (!delivered && !isVerifyingVk) {
+                tryCaptureVkCookies(manual = false)
             }
         }
     }
@@ -444,9 +465,22 @@ private fun ServiceOAuthWebViewDialog(
                             enabled = !isVerifyingVk,
                             onClick = {
                                 errorMessage = null
+                                statusHint = "Открываю страницу входа ВК…"
+                                webViewRef?.loadUrl(VK_WEB_LOGIN_URL)
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        ) {
+                            Text("Форма входа")
+                        }
+                        OutlinedButton(
+                            enabled = !isVerifyingVk,
+                            onClick = {
+                                errorMessage = null
                                 statusHint = "Очистил куки — войди заново"
                                 lastCheckedCookieHash = 0
                                 VkWebSession.clearWebViewVkCookies()
+                                webViewRef?.clearCache(true)
+                                webViewRef?.clearHistory()
                                 webViewRef?.loadUrl(VK_WEB_LOGIN_URL)
                             },
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
@@ -521,7 +555,7 @@ private fun ServiceOAuthWebViewDialog(
                                 domStorageEnabled = true
                                 databaseEnabled = true
                                 javaScriptCanOpenWindowsAutomatically = true
-                                setSupportMultipleWindows(false)
+                                setSupportMultipleWindows(true)
                                 loadWithOverviewMode = true
                                 useWideViewPort = true
                                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
@@ -539,6 +573,50 @@ private fun ServiceOAuthWebViewDialog(
                                         newProgress: Int,
                                     ) {
                                         loadProgress = newProgress
+                                    }
+
+                                    override fun onCreateWindow(
+                                        view: WebView?,
+                                        isDialog: Boolean,
+                                        isUserGesture: Boolean,
+                                        resultMsg: android.os.Message?,
+                                    ): Boolean {
+                                        val parentView = view ?: return false
+                                        val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                                        val popup =
+                                            WebView(parentView.context).apply {
+                                                webViewClient =
+                                                    object : WebViewClient() {
+                                                        override fun shouldOverrideUrlLoading(
+                                                            popupView: WebView?,
+                                                            req: WebResourceRequest?,
+                                                        ): Boolean {
+                                                            val rawUrl = req?.url?.toString().orEmpty()
+                                                            val popupScheme = req?.url?.scheme?.lowercase().orEmpty()
+                                                            when {
+                                                                popupScheme == "http" || popupScheme == "https" -> {
+                                                                    parentView.loadUrl(rawUrl)
+                                                                }
+                                                                popupScheme == "intent" -> {
+                                                                    val fb = extractIntentFallbackUrl(rawUrl)
+                                                                    if (fb != null) {
+                                                                        parentView.loadUrl(fb)
+                                                                    } else if (provider == OAuthProvider.VK) {
+                                                                        parentView.loadUrl(VK_WEB_LOGIN_URL)
+                                                                    }
+                                                                }
+                                                                provider == OAuthProvider.VK -> {
+                                                                    parentView.loadUrl(VK_WEB_LOGIN_URL)
+                                                                }
+                                                            }
+                                                            runCatching { popupView?.destroy() }
+                                                            return true
+                                                        }
+                                                    }
+                                            }
+                                        transport.webView = popup
+                                        resultMsg.sendToTarget()
+                                        return true
                                     }
                                 }
                             webViewClient =
@@ -570,10 +648,38 @@ private fun ServiceOAuthWebViewDialog(
                                         val u = request?.url?.toString() ?: return false
                                         if (provider == OAuthProvider.YANDEX && checkYandexUrl(view, u)) return true
                                         val scheme = request.url?.scheme?.lowercase().orEmpty()
+                                        if (scheme == "intent") {
+                                            val fallback = extractIntentFallbackUrl(u)
+                                            if (fallback != null) {
+                                                view?.loadUrl(fallback)
+                                            } else if (provider == OAuthProvider.VK) {
+                                                view?.loadUrl(VK_WEB_LOGIN_URL)
+                                            }
+                                            return true
+                                        }
                                         if (scheme != "http" && scheme != "https") {
+                                            if (provider == OAuthProvider.VK &&
+                                                (scheme == "vk" || scheme == "vkauth" || scheme == "vkid" || scheme == "vkontakte")
+                                            ) {
+                                                view?.loadUrl(VK_WEB_LOGIN_URL)
+                                            }
                                             return true
                                         }
                                         return false
+                                    }
+
+                                    override fun doUpdateVisitedHistory(
+                                        view: WebView?,
+                                        url: String?,
+                                        isReload: Boolean,
+                                    ) {
+                                        super.doUpdateVisitedHistory(view, url, isReload)
+                                        if (provider == OAuthProvider.VK) {
+                                            val lower = url.orEmpty().lowercase()
+                                            if (lower.contains("vk.ru") || lower.contains("vk.com")) {
+                                                tryCaptureVkCookies(manual = false)
+                                            }
+                                        }
                                     }
 
                                     override fun onPageFinished(

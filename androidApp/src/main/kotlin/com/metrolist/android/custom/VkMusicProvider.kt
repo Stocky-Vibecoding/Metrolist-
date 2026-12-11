@@ -2,6 +2,7 @@ package com.metrolist.android.custom
 
 import android.util.Log
 import android.webkit.CookieManager
+import android.webkit.WebStorage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -63,12 +64,15 @@ object VkWebSession {
             val merged = LinkedHashMap<String, String>()
             val urls =
                 listOf(
+                    "https://id.vk.com",
                     "https://m.vk.com",
                     "https://vk.com",
                     "https://login.vk.com",
+                    "https://id.vk.ru",
                     "https://m.vk.ru",
                     "https://vk.ru",
                     "https://login.vk.ru",
+                    "https://web.api.vk.ru",
                 )
             for (u in urls) {
                 val raw = cm.getCookie(u) ?: continue
@@ -84,22 +88,45 @@ object VkWebSession {
     fun clearWebViewVkCookies() {
         runCatching {
             val cm = CookieManager.getInstance()
-            val domains =
+            val entries =
                 listOf(
-                    "https://vk.ru",
-                    "https://m.vk.ru",
-                    "https://login.vk.ru",
-                    "https://id.vk.ru",
-                    "https://vk.com",
-                    "https://login.vk.com",
+                    "https://vk.ru" to ".vk.ru",
+                    "https://m.vk.ru" to ".vk.ru",
+                    "https://login.vk.ru" to ".vk.ru",
+                    "https://login.vk.ru" to ".login.vk.ru",
+                    "https://id.vk.ru" to ".vk.ru",
+                    "https://id.vk.ru" to ".id.vk.ru",
+                    "https://web.api.vk.ru" to ".vk.ru",
+                    "https://vk.com" to ".vk.com",
+                    "https://m.vk.com" to ".vk.com",
+                    "https://login.vk.com" to ".vk.com",
+                    "https://login.vk.com" to ".login.vk.com",
+                    "https://id.vk.com" to ".vk.com",
+                    "https://id.vk.com" to ".id.vk.com",
                 )
-            for (d in domains) {
-                val raw = cm.getCookie(d) ?: continue
+            for ((url, domain) in entries) {
+                val raw = cm.getCookie(url) ?: continue
                 parseCookieMap(raw).keys.forEach { key ->
-                    cm.setCookie(d, "$key=; Max-Age=0; Path=/")
+                    cm.setCookie(url, "$key=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/")
+                    cm.setCookie(url, "$key=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/; Domain=$domain")
                 }
             }
             cm.flush()
+        }
+        runCatching {
+            val ws = WebStorage.getInstance()
+            listOf(
+                "https://vk.ru",
+                "https://m.vk.ru",
+                "https://id.vk.ru",
+                "https://login.vk.ru",
+                "https://vk.com",
+                "https://m.vk.com",
+                "https://id.vk.com",
+                "https://login.vk.com",
+            ).forEach { origin ->
+                ws.deleteOrigin(origin)
+            }
         }
         invalidateCachedToken()
     }
