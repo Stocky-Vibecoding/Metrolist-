@@ -144,7 +144,7 @@ class DeezerReferenceClient {
             relatedArtistsCache[cacheKey]?.let { return@withContext it.take(limit) }
 
             val artistId = lookupArtistId(clean) ?: return@withContext emptyList()
-            val fetched =
+            val fetched: List<String> =
                 try {
                     val safeLimit = limit.coerceIn(1, 15)
                     val resp = CustomHttp.get("${apiBaseUrl()}/artist/$artistId/related?limit=$safeLimit", timeoutMs = 4_000)
@@ -189,7 +189,7 @@ class DeezerReferenceClient {
             artistTopTracksCache[cacheKey]?.let { return@withContext it.take(limit) }
 
             val artistId = lookupArtistId(clean) ?: return@withContext emptyList()
-            val fetched =
+            val fetched: List<AiTrackSuggestion> =
                 try {
                     val safeLimit = limit.coerceIn(1, 15)
                     val resp = CustomHttp.get("${apiBaseUrl()}/artist/$artistId/top?limit=$safeLimit", timeoutMs = 4_000)
